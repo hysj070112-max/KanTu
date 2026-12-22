@@ -16,15 +16,15 @@
 
 ## 界面预览（Screenshots）
 
-> 截图目录位于 `docs/screenshots/`，可将实机截图放入该目录替换占位图：
+### 双页同屏对比（左：直出 JPG vs 右：LibRaw 真实 RAW 解码）· 顶部 OSD · 底部悬浮控制栏
 
-| 主界面与四区可收起布局 | RAW 真实解码、直方图与 EXIF 面板 |
-| :---: | :---: |
-| ![主界面预览](docs/screenshots/main_window.png) | ![RAW 与直方图](docs/screenshots/raw_histogram.png) |
+![双页并排对比 JPG 与 LibRaw 真实 RAW 解码](docs/screenshots/dual_page_jpg_vs_raw.jpg)
 
-| 双页漫画模式与局部放大镜 | 类 PotPlayer 分级右键菜单与设置 |
-| :---: | :---: |
-| ![双页漫画与放大镜](docs/screenshots/manga_loupe.png) | ![右键菜单与设置](docs/screenshots/context_menu_settings.png) |
+### 直方图 / EXIF 信息面板与类 PotPlayer 分级右键菜单
+
+| RGB/亮度直方图 · RAW 来源与 EXIF | 分级右键菜单 · 面板与视图控制 | 轻量文件操作与快速分拣菜单 |
+| :---: | :---: | :---: |
+| ![RAW 直方图与 EXIF 面板](docs/screenshots/raw_histogram_exif.png) | ![分级右键菜单与面板控制](docs/screenshots/context_menu_panels.jpg) | ![轻量文件管理与快速分拣](docs/screenshots/context_menu_file_ops.jpg) |
 
 ---
 
