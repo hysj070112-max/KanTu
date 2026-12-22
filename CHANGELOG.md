@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to **KanTu（看图器）** are documented in this file.
+
+---
+
+## [1.1.0] - 2026-12-22
+
+### Fixed & Improved (RAW Decoding)
+* **True LibRaw Sensor Decoding by Default**: Changed the default camera RAW pipeline (`RW2`, `CR2`, `CR3`, `NEF`, `ARW`, `DNG`, `ORF`, `RAF`, etc.) from displaying camera-styled embedded JPEG previews to real `LibRaw` (`rawpy.postprocess`) sensor demosaicing (`ColorSpace.sRGB`, 8-bit, `DemosaicAlgorithm.AHD`, camera white balance, and optional auto-brightness), closely matching the natural sensor rendition of Windows Photos.
+* **3-Stage Flicker-Free Progressive RAW Pipeline**:
+  1. Instant (<15 ms) embedded preview placeholder with `RAW 解码中…` status badge;
+  2. Background `half_size=True` real LibRaw decode with seamless in-place buffer replacement (preserving active zoom, pan, and rotation);
+  3. On-demand full-resolution 1:1 AHD decode triggered strictly when zooming to `>= 100%` or activating the Magnifier Loupe (`Z` / Middle-Click / `Shift+Z`).
+* **Orientation Double-Rotation Fix**: Delegated RAW sensor orientation directly to LibRaw without redundant post-rotation, and added pre-rotated aspect ratio guards for embedded previews across vertical RAW shots.
+* **Versioned Cache Invalidation**: Added decoder protocol version (`raw_v2`) and RAW display/white-balance/brightness signatures to both the 512 MB RAM LRU cache and sharded disk thumbnail SHA-256 keys, automatically invalidating stale v1.0.0 previews.
+* **Accurate Histogram & Pixel Picker on RAW**: Ensured the 256-bin RGB/Luminance histogram and `(X, Y)` / `#HEX` pixel color picker sample strictly from the real LibRaw-decoded image rather than temporary placeholders.
+
+### Added
+* **RAW Display Mode Quick Switch**: Added **真实 RAW 解码 / 相机内嵌预览**, **Camera / Auto White Balance**, **Auto Brightness**, and **Use True Decode for RAW Thumbnails** options in both `Settings -> Display / Thumbnail` and the right-click `📷 RAW 显示方式` submenu.
+* **Source Attribution in Info Panel & Tab OSD**: Clearly displays `RAW · LibRaw 解码（半尺寸）`, `RAW · LibRaw 解码（全尺寸）`, or `RAW · 相机内嵌预览`.
+* **Windows Installer & Release Automation**: Added bilingual (Simplified Chinese & English) non-admin Inno Setup 6 installer script (`installer/kantu.iss` + `installer/ChineseSimplified.isl`), frozen bundle 6-format self-verification (`--verify-bundle`), and PowerShell 5.1 one-click build script (`scripts/build_release.ps1`) producing `KanTu-Setup-1.1.0-x64.exe`, `KanTu-1.1.0-portable-x64.zip`, and `SHA256SUMS.txt`.
+* **PyInstaller Size Optimization**: Trimmed unused Qt/QML/PDF/software-GL modules, reducing portable archive size to ~53 MB.
+
+---
+
+## [1.0.0] - 2026-12-20
+
+### Added
+* **PotPlayer-Style Dark/Light Minimalist UI**: Four resizable & collapsible panels (lazy-loaded Folder Tree with Bookmarks, main hardware-accelerated `QGraphicsView` canvas with floating auto-hide Control Bar & mouse-transparent OSD, virtualized Playlist / EXIF+Histogram dual-tab side panel, and auto-centering virtualized Thumbnail Strip) with full layout persistence.
+* **High-Performance Async Engine**: Dual-track cold start (<1 s), directional neighbor preloading, 512 MB byte-bounded LRU memory cache, two-tier L1 RAM + L2 256-bucket sharded disk thumbnail cache, generation-based task cancellation, and on-demand high-res ROI tile loading for huge (`20000×20000`+) images.
+* **Rich Format & Media Support**: `JPG`, `PNG`, `BMP`, animated `GIF`/`WebP`/`APNG` (play/pause, frame-by-frame stepping, `0.25x`–`4x` speed), multi-page `TIFF`, `SVG`, `ICO`, `TGA`, `PSD`, plus optional `HEIC`/`AVIF` (`pillow-heif`) and camera `RAW` (`rawpy`).
+* **Zero-Extraction Manga Mode**: Direct `.zip` / `.cbz` archive streaming in memory, Dual-Page spread mode (LTR & Japanese RTL), automatic single-page display for wide spreads, and `Shift+←/→` single-page alignment stepping.
+* **Inspection Tools**: Hold-`Z` / Middle-Click Magnifier Loupe (`2x`–`16x`) with crosshair, live pixel `(X, Y)` & `RGB`/`#HEX` HUD (`C` / `Alt+C`), asynchronous EXIF + decimal GPS inspector, and interactive 256-bin RGB/Luminance histogram.
+* **Lightweight File Operations & System Integration**: Recycle Bin deletion (`send2trash`), stem-preselected safe rename (`F2`), collision-safe Copy/Move with 9 customizable Quick-Sort slots (`Alt+1`–`Alt+9`), non-destructive Save Rotated View As (`Ctrl+S`), Set Desktop Wallpaper, single-instance Named Pipe IPC, visual shortcut recorder with conflict resolution, and admin-free `HKCU` file associations.

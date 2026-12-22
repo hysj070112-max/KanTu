@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows Installer & Portable Release
+    runs-on: windows-latest
+
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        shell: powershell
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Install Inno Setup 6 via Chocolatey
+        shell: powershell
+        run: |
+          choco install innosetup --no-progress -y
+
+      - name: Build installer, portable ZIP, and SHA256 checksums
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -RequireInnoSetup
+
+      - name: Extract version notes from CHANGELOG.md
+        shell: powershell
+        run: |
+          $TagVer = ($env:GITHUB_REF_NAME -replace '^v', '')
+          $RawLog = Get-Content -Path "CHANGELOG.md" -Raw -Encoding UTF8
+          $Pattern = "(?s)## \[$([regex]::Escape($TagVer))\][^\r\n]*\r?\n(.*?)(?=\r?\n## \[|\z)"
+          $Match = [regex]::Match($RawLog, $Pattern)
+          if ($Match.Success) {
+              $Notes = $Match.Groups[1].Value.Trim()
+          } else {
+              $Notes = "KanTu Release v$TagVer"
+          }
+          if (-not (Test-Path "build")) { New-Item -ItemType Directory -Path "build" -Force | Out-Null }
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\release_notes.md"), $Notes, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: build/release_notes.md
+          files: |
+            installer/Output/KanTu-Setup-*-x64.exe
+            dist/KanTu-*-portable-x64.zip
+            dist/SHA256SUMS.txt
+          draft: false
+          prerelease: false
