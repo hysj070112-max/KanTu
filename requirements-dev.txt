@@ -1,0 +1,6 @@
+# Runtime dependencies
+-r requirements.txt
+
+# Testing and packaging dependencies (development and release build only)
+pytest>=8.0.0
+pyinstaller>=6.5.0

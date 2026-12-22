@@ -1,0 +1,9 @@
+# Core runtime dependencies (required)
+PySide6>=6.6.0
+Pillow>=10.2.0
+send2trash>=1.8.2
+
+# Optional format plugins and array acceleration (graceful fallback when absent)
+pillow-heif>=0.16.0
+rawpy>=0.21.0
+numpy>=1.26.0
