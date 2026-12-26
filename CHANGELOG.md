@@ -4,6 +4,15 @@ All notable changes to **KanTu（看图器）** are documented in this file.
 
 ---
 
+## [1.2.1] - 2026-12-26
+
+### Fixed & Improved (AB Split-View Comparison)
+* **Solid Center Black Divider Bar (`CompareSplitter`)**: Upgraded AB Split-View Compare (`B` key / `AB对比` button) with an unmistakable `8px` solid pure-black center bar separating Left `[A]` and Right `[B]` into two strictly clipped independent viewports, preventing zoomed photos from ever visually stitching together.
+* **Clean Dual-Page → AB Compare Transition**: Fixed a bug where switching directly from Dual-Page Manga Mode (`D`) into AB Compare (`B`) left the primary canvas displaying a stitched spread until the next image change.
+* **Bidirectional Zoom/Rotation/Loupe Sync & Smart RAW+JPG Stepping**: Zooming from Right Viewport B now updates the title bar and control bar zoom percentage live; rotation/flip (`Ctrl+←/→`, `H`, `V`) mirrors to both panes; holding `Z` activates the Magnifier Loupe on whichever pane the cursor hovers over; and pressing `←`/`→` in AB Compare automatically steps by 2 when adjacent files share the same stem (e.g., `P1011756.JPG` + `P1011756.RW2`).
+
+---
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

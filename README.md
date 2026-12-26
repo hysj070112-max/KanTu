@@ -73,11 +73,11 @@
 
 前往本仓库的 [**Releases**](../../releases) 页面下载最新版本：
 
-1. **Windows 安装版（推荐）**：`KanTu-Setup-1.2.0-x64.exe`
+1. **Windows 安装版（推荐）**：`KanTu-Setup-1.2.1-x64.exe`
    * 支持简体中文与英文安装界面。
    * 默认按**当前用户免管理员权限安装**（`%LOCALAPPDATA%\Programs\KanTu`），也可在启动弹窗中选择“为所有用户安装”。
    * 安装过程中可按需勾选创建桌面快捷方式与关联常见图片/RAW/CBZ/CB7/CBR 格式（写入 `HKCU`）。
-2. **Windows 绿色便携版**：`KanTu-1.2.0-portable-x64.zip`
+2. **Windows 绿色便携版**：`KanTu-1.2.1-portable-x64.zip`
    * 解压至任意目录，双击 `KanTu\KanTu.exe` 即可运行，无需安装 Python。
 
 ---
@@ -148,7 +148,7 @@ python -m venv .venv
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
 ```
 
-脚本将依次自动完成：清理旧目录 → 运行全套 `pytest` 测试 → `PyInstaller` 打包并执行无 Python 环境六格式自检 → 调用 `ISCC.exe` 编译 `installer\Output\KanTu-Setup-1.2.0-x64.exe` → 压缩生成 `dist\KanTu-1.2.0-portable-x64.zip` → 输出 `dist\SHA256SUMS.txt` 校验文件。
+脚本将依次自动完成：清理旧目录 → 运行全套 `pytest` 测试 → `PyInstaller` 打包并执行无 Python 环境六格式自检 → 调用 `ISCC.exe` 编译 `installer\Output\KanTu-Setup-1.2.1-x64.exe` → 压缩生成 `dist\KanTu-1.2.1-portable-x64.zip` → 输出 `dist\SHA256SUMS.txt` 校验文件。
 
 ---
 

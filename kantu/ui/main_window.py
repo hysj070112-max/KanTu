@@ -316,8 +316,9 @@ class MainWindow(QMainWindow):
         canvas_layout.setSpacing(0)
 
         self._view_splitter = QSplitter(Qt.Orientation.Horizontal, self._canvas_container)
+        self._view_splitter.setObjectName("CompareSplitter")
         self._view_splitter.setChildrenCollapsible(False)
-        self._view_splitter.setHandleWidth(2)
+        self._view_splitter.setHandleWidth(8)
 
         self._image_view = ImageView(
             translator=self._tr,
@@ -526,7 +527,10 @@ class MainWindow(QMainWindow):
             and not event.isAutoRepeat()
             and event.modifiers() == Qt.KeyboardModifier.NoModifier
         ):
-            self._image_view.set_loupe_key_held(True)
+            if self._ab_compare_active and self._compare_view.underMouse():
+                self._compare_view.set_loupe_key_held(True)
+            else:
+                self._image_view.set_loupe_key_held(True)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -534,6 +538,7 @@ class MainWindow(QMainWindow):
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Z and not event.isAutoRepeat():
             self._image_view.set_loupe_key_held(False)
+            self._compare_view.set_loupe_key_held(False)
             event.accept()
             return
         super().keyReleaseEvent(event)
@@ -542,6 +547,7 @@ class MainWindow(QMainWindow):
         # 切出窗口失焦时自动复位按住 Z 键的状态，防止 Alt+Tab 后放大镜卡住
         if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
             self._image_view.set_loupe_key_held(False)
+            self._compare_view.set_loupe_key_held(False)
         super().changeEvent(event)
 
     # -------------------- 双页漫画模式、放大镜与拾色器 API --------------------
@@ -653,12 +659,13 @@ class MainWindow(QMainWindow):
                 self._config.dual_page_mode = False
                 self._control_bar.set_dual_page_checked(False)
             self._compare_view.setVisible(True)
-            half_w = max(160, self._canvas_container.width() // 2)
+            half_w = max(160, (self._canvas_container.width() - 8) // 2)
             self._view_splitter.setSizes([half_w, half_w])
             self._load_playlist_current()
+            QTimer.singleShot(0, self._realign_ab_viewports_after_layout)
             if not silent:
                 self._osd.show_toast(
-                    "⚖ AB 细节对比已开启（滚轮缩放 / 拖拽同步，Shift+B 锁定基准图 A）"
+                    "⚖ AB 分屏对比已开启（中间黑杠分隔，放大/平移同步，Shift+B 锁定基准图 A）"
                 )
         else:
             self._image_engine.cancel_compare_pending()
@@ -749,6 +756,15 @@ class MainWindow(QMainWindow):
                 "#fbbf24",
             )
 
+    def _realign_ab_viewports_after_layout(self) -> None:
+        """进入 AB 分屏对比后等待 Qt 布局稳定，严格居中黑杠并重新对齐左右两视口缩放与视野。"""
+        if not self._ab_compare_active or not self._compare_view.isVisible():
+            return
+        half_w = max(160, (self._canvas_container.width() - 8) // 2)
+        self._view_splitter.setSizes([half_w, half_w])
+        if self._image_view.has_image and self._compare_view.has_image:
+            self._sync_ab_viewport(self._image_view, self._compare_view)
+
     def _sync_ab_viewport(self, source: ImageView, target: ImageView) -> None:
         """将 AB 对比中一侧视口的缩放倍率与归一化平移坐标实时同步到另一侧视口。"""
         if not self._ab_compare_active or self._syncing_ab_viewports:
@@ -763,6 +779,12 @@ class MainWindow(QMainWindow):
             target.apply_synced_viewport_state(*state)
         finally:
             self._syncing_ab_viewports = False
+        self._control_bar.update_zoom_percent(self._image_view.zoom_factor)
+        self._update_title_bar()
+        if self._osd.is_info_visible:
+            self._refresh_info_osd_text()
+        self._image_view.viewport().update()
+        self._compare_view.viewport().update()
 
     def _on_compare_full_raw_requested(self, path: Path) -> None:
         if (
@@ -1791,6 +1813,17 @@ class MainWindow(QMainWindow):
 
     # -------------------- 浏览切图（自动适配单页 / 双页漫画步长） --------------------
 
+    @staticmethod
+    def _entries_share_pair_stem(e1: FileEntry, e2: FileEntry) -> bool:
+        """判断两条相邻目录条目是否为同目录同主文件名的一对（如 P1011756.JPG 与 P1011756.RW2）。"""
+        if is_archive_member_path(e1.path) or is_archive_member_path(e2.path):
+            return False
+        return (
+            e1.path.stem.casefold() == e2.path.stem.casefold()
+            and normalize_path_key(e1.path.parent) == normalize_path_key(e2.path.parent)
+            and e1.ext != e2.ext
+        )
+
     def show_prev_image(self) -> None:
         self._last_nav_forward = False
         total = self._playlist.total_count
@@ -1804,6 +1837,21 @@ class MainWindow(QMainWindow):
             self._sync_selection_across_panels()
             self._load_playlist_current()
             return
+
+        # AB 对比模式（未锁定基准且未开启折叠）下，若前两张恰为同名 RAW+JPG 一对，自动成对后退 2 张
+        if (
+            self._ab_compare_active
+            and self._ab_pinned_path is None
+            and not self._config.pair_raw_jpeg
+            and self._playlist.current_index >= 2
+        ):
+            entries = self._playlist.entries
+            cidx = self._playlist.current_index
+            if self._entries_share_pair_stem(entries[cidx - 2], entries[cidx - 1]):
+                self._playlist.select_index(cidx - 2)
+                self._sync_selection_across_panels()
+                self._load_playlist_current()
+                return
 
         prev_path = self._playlist.prev(self._config.loop_mode)
         if prev_path is not None:
@@ -1828,8 +1876,20 @@ class MainWindow(QMainWindow):
         if total <= 0:
             return
 
-        # 双页漫画模式下：若当前正并排展示两张页码，则前进一次跨越 2 页
-        step = 2 if (self._config.dual_page_mode and self._image_view.is_dual_display_active) else 1
+        # 双页漫画模式或 AB 对比同名 RAW+JPG 成对展示时，前进一次跨越 2 张直达下一组
+        step = 1
+        if self._config.dual_page_mode and self._image_view.is_dual_display_active:
+            step = 2
+        elif (
+            self._ab_compare_active
+            and self._ab_pinned_path is None
+            and not self._config.pair_raw_jpeg
+            and (self._playlist.current_index + 1) < total
+        ):
+            entries = self._playlist.entries
+            cidx = self._playlist.current_index
+            if self._entries_share_pair_stem(entries[cidx], entries[cidx + 1]):
+                step = 2
         target_idx = self._playlist.current_index + step
 
         if target_idx < total:
@@ -1932,36 +1992,48 @@ class MainWindow(QMainWindow):
         if not self._image_view.has_image:
             return
         deg = self._image_view.rotate_left()
+        if self._ab_compare_active and self._compare_view.has_image:
+            self._compare_view.rotate_left()
         self._osd.show_toast(f"向左旋转 90° (当前 {deg}°)")
 
     def rotate_right(self) -> None:
         if not self._image_view.has_image:
             return
         deg = self._image_view.rotate_right()
+        if self._ab_compare_active and self._compare_view.has_image:
+            self._compare_view.rotate_right()
         self._osd.show_toast(f"向右旋转 90° (当前 {deg}°)")
 
     def rotate_180(self) -> None:
         if not self._image_view.has_image:
             return
         deg = self._image_view.rotate_180()
+        if self._ab_compare_active and self._compare_view.has_image:
+            self._compare_view.rotate_180()
         self._osd.show_toast(f"旋转 180° (当前 {deg}°)")
 
     def flip_horizontal(self) -> None:
         if not self._image_view.has_image:
             return
         state = self._image_view.flip_horizontal()
+        if self._ab_compare_active and self._compare_view.has_image:
+            self._compare_view.flip_horizontal()
         self._osd.show_toast("水平翻转: 开启" if state else "水平翻转: 关闭")
 
     def flip_vertical(self) -> None:
         if not self._image_view.has_image:
             return
         state = self._image_view.flip_vertical()
+        if self._ab_compare_active and self._compare_view.has_image:
+            self._compare_view.flip_vertical()
         self._osd.show_toast("垂直翻转: 开启" if state else "垂直翻转: 关闭")
 
     def reset_orientation(self) -> None:
         if not self._image_view.has_image:
             return
         self._image_view.reset_orientation()
+        if self._ab_compare_active and self._compare_view.has_image:
+            self._compare_view.reset_orientation()
         self._osd.show_toast("已重置旋转与翻转")
 
     def set_zoom_mode(self, mode: ZoomMode) -> None:
@@ -2891,6 +2963,7 @@ class MainWindow(QMainWindow):
                 # 若左侧为锁定基准图且已显示在同一路径且非强制重载，保留 A 视口不动，仅刷新右侧 B
                 need_reload_left = (
                     self._preserve_view_on_reload_once
+                    or self._image_view.is_dual_display_active
                     or self._current_decoded is None
                     or normalize_path_key(self._current_decoded.path) != normalize_path_key(left_path)
                 )

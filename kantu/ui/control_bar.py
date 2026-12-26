@@ -160,7 +160,7 @@ class ControlBar(QFrame):
         self._btn_dual.clicked.connect(self.dual_page_toggled.emit)
 
         self._btn_ab = self._make_button(
-            "AB",
+            "AB对比",
             self._tr.tr("bar.ab_compare"),
             checkable=True,
         )

@@ -539,3 +539,95 @@ def test_main_window_raw_jpg_pair_swap_linked_ops_menu_and_settings(
 
     win.close()
 
+
+def test_ab_compare_black_divider_from_dual_page_sync_rotate_and_pair_step(
+    tmp_path: Path,
+) -> None:
+    """验证从双页拼合模式直切 AB 分屏对比时彻底解除拼合、保留 8px 纯黑分隔杠、双向缩放旋转同步及同名成对步进。"""
+    app = _ensure_qapp()
+
+    gallery = tmp_path / "ab_divider"
+    gallery.mkdir()
+    s1_jpg = gallery / "P1011756.JPG"
+    s1_png = gallery / "P1011756.PNG"
+    s2_jpg = gallery / "P1011757.JPG"
+    s2_png = gallery / "P1011757.PNG"
+    for p, col in (
+        (s1_jpg, (200, 60, 60)),
+        (s1_png, (60, 180, 90)),
+        (s2_jpg, (60, 90, 210)),
+        (s2_png, (210, 180, 50)),
+    ):
+        Image.new("RGB", (300, 450), col).save(p)
+
+    cfg_mgr = ConfigManager(config_path=tmp_path / "cfg_ab_bar.json")
+    cfg = cfg_mgr.load()
+    cfg.thumbnail_cache_dir = str(tmp_path / "thumbs_ab_bar")
+    cfg.single_instance = False
+    cfg.dual_page_mode = True  # 模拟用户原本停留在双页拼合模式
+
+    win = MainWindow(
+        config_manager=cfg_mgr,
+        ipc_server_name=f"KanTu_ABBar_{uuid.uuid4().hex[:8]}",
+    )
+    win.resize(1000, 700)
+    win.show()
+    win.open_path(s1_jpg)
+
+    assert _pump_until(
+        app,
+        lambda: win.playlist.total_count == 4 and win.image_view.is_dual_display_active,
+    )
+
+    # 从双页拼合模式直接按 B 切换到 AB 独立分屏对比：左视口必须解除双页拼合，中间为 8px CompareSplitter 黑杠
+    win.toggle_ab_compare_mode()
+    assert win.is_ab_compare_active is True
+    assert win._view_splitter.objectName() == "CompareSplitter"
+    assert win._view_splitter.handleWidth() == 8
+    assert _pump_until(
+        app,
+        lambda: (
+            not win.image_view.is_dual_display_active
+            and win.compare_view.has_image
+            and win.compare_view.current_decoded_image is not None
+            and win.compare_view.current_decoded_image.path == s1_png.resolve()
+        ),
+    )
+
+    # 右视口 B 缩放至 200% 时，左视口 A 同步缩放至 200% 且窗口标题缩放比例实时更新
+    win.compare_view.zoom_at_viewport_pos(2.0, win.compare_view.viewport().rect().center())
+    app.processEvents()
+    assert abs(win.image_view.zoom_factor - 2.0) < 0.05
+    assert "200%" in win.windowTitle()
+
+    # 旋转同步：右旋 90° 应同时作用于左 A 与右 B
+    win.rotate_right()
+    assert win.image_view.rotation_degrees == 90
+    assert win.compare_view.rotation_degrees == 90
+
+    # 未开启 Alt+G 折叠时，P1011756.JPG + P1011756.PNG 同名成对展示按下一张应智能步进 2 张直达 P1011757 一对
+    win.show_next_image()
+    assert _pump_until(
+        app,
+        lambda: (
+            win.playlist.current_index == 2
+            and win.compare_view.current_decoded_image is not None
+            and win.compare_view.current_decoded_image.path == s2_png.resolve()
+        ),
+    )
+    assert win.playlist.current_path == s2_jpg.resolve()
+
+    # 按上一张应成对退回 index 0 (P1011756.JPG + P1011756.PNG)
+    win.show_prev_image()
+    assert _pump_until(
+        app,
+        lambda: (
+            win.playlist.current_index == 0
+            and win.compare_view.current_decoded_image is not None
+            and win.compare_view.current_decoded_image.path == s1_png.resolve()
+        ),
+    )
+
+    win.close()
+
+

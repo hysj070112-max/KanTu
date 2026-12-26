@@ -28,6 +28,20 @@ QSplitter::handle:hover {
     background-color: #2563eb;
 }
 
+/* AB 双图独立分屏对比中心纯黑分隔杠（浅色主题下亦清晰隔离左右两张放大画面） */
+QSplitter#CompareSplitter::handle:horizontal {
+    width: 8px;
+    background-color: #000000;
+    border-left: 1px solid #1f2937;
+    border-right: 1px solid #1f2937;
+}
+
+QSplitter#CompareSplitter::handle:horizontal:hover {
+    background-color: #111827;
+    border-left: 1px solid #2563eb;
+    border-right: 1px solid #2563eb;
+}
+
 QFrame#SidePanel {
     background-color: #f9fafb;
     border: none;
