@@ -125,7 +125,7 @@ Root: HKCU; Subkey: "Software\KanTu\Capabilities"; ValueType: string; ValueName:
 Root: HKCU; Subkey: "Software\KanTu\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "KanTu 本地高性能图片查看器"; Flags: uninsdeletekey; Tasks: associmages
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "KanTu"; ValueData: "Software\KanTu\Capabilities"; Flags: uninsdeletevalue; Tasks: associmages
 
-; 21 种支持关联扩展名（与 kantu/app/file_assoc.py 中 ALL_ASSOCIABLE_EXTENSIONS 完全一致）
+; 23 种支持关联扩展名（与 kantu/app/file_assoc.py 中 ALL_ASSOCIABLE_EXTENSIONS 完全一致）
 Root: HKCU; Subkey: "Software\KanTu\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpg"; ValueData: "{#MyProgId}"; Flags: uninsdeletevalue; Tasks: associmages
 Root: HKCU; Subkey: "Software\Classes\.jpg\OpenWithProgids"; ValueType: string; ValueName: "{#MyProgId}"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associmages
 Root: HKCU; Subkey: "Software\KanTu\Capabilities\FileAssociations"; ValueType: string; ValueName: ".jpeg"; ValueData: "{#MyProgId}"; Flags: uninsdeletevalue; Tasks: associmages
@@ -168,6 +168,10 @@ Root: HKCU; Subkey: "Software\KanTu\Capabilities\FileAssociations"; ValueType: s
 Root: HKCU; Subkey: "Software\Classes\.dng\OpenWithProgids"; ValueType: string; ValueName: "{#MyProgId}"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associmages
 Root: HKCU; Subkey: "Software\KanTu\Capabilities\FileAssociations"; ValueType: string; ValueName: ".cbz"; ValueData: "{#MyProgId}"; Flags: uninsdeletevalue; Tasks: associmages
 Root: HKCU; Subkey: "Software\Classes\.cbz\OpenWithProgids"; ValueType: string; ValueName: "{#MyProgId}"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associmages
+Root: HKCU; Subkey: "Software\KanTu\Capabilities\FileAssociations"; ValueType: string; ValueName: ".cb7"; ValueData: "{#MyProgId}"; Flags: uninsdeletevalue; Tasks: associmages
+Root: HKCU; Subkey: "Software\Classes\.cb7\OpenWithProgids"; ValueType: string; ValueName: "{#MyProgId}"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associmages
+Root: HKCU; Subkey: "Software\KanTu\Capabilities\FileAssociations"; ValueType: string; ValueName: ".cbr"; ValueData: "{#MyProgId}"; Flags: uninsdeletevalue; Tasks: associmages
+Root: HKCU; Subkey: "Software\Classes\.cbr\OpenWithProgids"; ValueType: string; ValueName: "{#MyProgId}"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associmages
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppDisplayName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
@@ -175,7 +179,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 [Code]
 procedure CleanRuntimeHkcuAssociations();
 var
-  Exts: array[0..20] of String;
+  Exts: array[0..22] of String;
   I: Integer;
 begin
   Exts[0] := '.jpg';
@@ -199,6 +203,8 @@ begin
   Exts[18] := '.arw';
   Exts[19] := '.dng';
   Exts[20] := '.cbz';
+  Exts[21] := '.cb7';
+  Exts[22] := '.cbr';
 
   for I := 0 to High(Exts) do
   begin

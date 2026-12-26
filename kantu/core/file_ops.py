@@ -16,7 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Final
 
@@ -82,6 +82,67 @@ def trash_file(path: Path) -> None:
     if not path.exists():
         raise FileNotFoundError(f"文件不存在：{path}")
     send2trash(str(path))
+
+
+def trash_files(paths: Iterable[Path]) -> list[Path]:
+    """将一组关联文件（如 RAW+JPG 一对）安全移入回收站，返回实际删除的路径列表。"""
+    removed: list[Path] = []
+    seen: set[str] = set()
+    for p in paths:
+        k = normalize_path_key(p)
+        if k in seen:
+            continue
+        seen.add(k)
+        if p.exists():
+            send2trash(str(p))
+            removed.append(p)
+    if not removed:
+        raise FileNotFoundError("待删除文件不存在。")
+    return removed
+
+
+def rename_paired_files(
+    primary_path: Path,
+    companion_path: Path | None,
+    requested_name: str,
+) -> tuple[Path, Path | None]:
+    """联动重命名主图与 RAW+JPG 伴侣图（同步更新主文件名 stem 并各自保留原始扩展名，失败自动回滚）。"""
+    if companion_path is None or not companion_path.is_file():
+        return (rename_image_file(primary_path, requested_name), None)
+
+    raw_name = requested_name.strip()
+    if "." not in raw_name and primary_path.suffix:
+        raw_name = f"{raw_name}{primary_path.suffix}"
+    err = validate_filename(raw_name)
+    if err is not None:
+        raise ValueError(err)
+
+    new_stem = Path(raw_name).stem
+    comp_new_name = f"{new_stem}{companion_path.suffix}"
+    err_comp = validate_filename(comp_new_name)
+    if err_comp is not None:
+        raise ValueError(err_comp)
+
+    dest_primary = primary_path.with_name(raw_name)
+    dest_comp = companion_path.with_name(comp_new_name)
+
+    if dest_primary.exists() and normalize_path_key(dest_primary) != normalize_path_key(primary_path):
+        raise FileExistsError(f"同目录下已存在名为“{raw_name}”的文件。")
+    if dest_comp.exists() and normalize_path_key(dest_comp) != normalize_path_key(companion_path):
+        raise FileExistsError(f"同目录下已存在伴侣同名文件“{comp_new_name}”。")
+
+    new_primary = rename_image_file(primary_path, raw_name)
+    try:
+        new_comp = rename_image_file(companion_path, comp_new_name)
+    except Exception:
+        # 若伴侣重命名失败，将主文件安全回滚至原名，保证成对一致性
+        if new_primary != primary_path and new_primary.is_file():
+            try:
+                new_primary.rename(primary_path)
+            except OSError:
+                pass
+        raise
+    return (new_primary, new_comp)
 
 
 def rename_image_file(src_path: Path, requested_name: str) -> Path:
@@ -287,7 +348,7 @@ class _FileOpRunnable(QRunnable):
         self,
         op_type: str,
         src_path: Path,
-        fn: Callable[[], Path | None],
+        fn: Callable[[], object],
         signals: _FileOpSignals,
     ) -> None:
         super().__init__()
@@ -323,12 +384,18 @@ class AsyncFileOpsExecutor(QObject):
         self._pool = thread_pool or QThreadPool.globalInstance()
         self._active_signals: list[_FileOpSignals] = []
 
-    def submit_trash(self, src_path: Path) -> None:
-        """异步移入回收站 (`op_type = 'trash'`)。"""
+    def submit_trash(
+        self,
+        src_path: Path,
+        companion_path: Path | None = None,
+    ) -> None:
+        """异步移入回收站（支持 RAW+JPG 成对联动删除，`op_type = 'trash'`）。"""
+        targets = [src_path]
+        if companion_path is not None and companion_path.is_file():
+            targets.append(companion_path)
 
-        def _work() -> Path | None:
-            trash_file(src_path)
-            return None
+        def _work() -> object:
+            return trash_files(targets)
 
         self._submit("trash", src_path, _work)
 
@@ -338,15 +405,43 @@ class AsyncFileOpsExecutor(QObject):
         dest_dir: Path,
         move: bool,
         slot_tag: str = "",
+        companion_path: Path | None = None,
     ) -> None:
-        """异步复制或移动文件 (`op_type = 'move...'` 或 `'copy...'`)。"""
+        """异步复制或移动单图或成对 RAW+JPG 文件 (`op_type = 'move...'` 或 `'copy...'`)。"""
         base_op = "move" if move else "copy"
         op_type = f"{base_op}:{slot_tag}" if slot_tag else base_op
-        self._submit(
-            op_type,
-            src_path,
-            lambda: copy_or_move_file(src_path, dest_dir, move=move),
-        )
+        targets = [src_path]
+        if companion_path is not None and companion_path.is_file():
+            targets.append(companion_path)
+
+        def _work() -> object:
+            moved_pairs: list[tuple[Path, Path]] = []
+            for item in targets:
+                dst = copy_or_move_file(item, dest_dir, move=move)
+                moved_pairs.append((item, dst))
+            return moved_pairs if len(moved_pairs) > 1 else moved_pairs[0][1]
+
+        self._submit(op_type, src_path, _work)
+
+    def submit_batch_transfer(
+        self,
+        src_paths: list[Path],
+        dest_dir: Path,
+        move: bool = False,
+    ) -> None:
+        """异步批量复制或移动一组图片（如“批量导出已标星图片到目标文件夹”）。"""
+        op_type = "batch_move" if move else "batch_copy"
+        anchor = src_paths[0] if src_paths else dest_dir
+
+        def _work() -> object:
+            transferred: list[tuple[Path, Path]] = []
+            for p in src_paths:
+                if p.is_file():
+                    dst = copy_or_move_file(p, dest_dir, move=move)
+                    transferred.append((p, dst))
+            return transferred
+
+        self._submit(op_type, anchor, _work)
 
     def submit_save_rotated_as(
         self,
@@ -402,7 +497,7 @@ class AsyncFileOpsExecutor(QObject):
         self,
         op_type: str,
         src_path: Path,
-        fn: Callable[[], Path | None],
+        fn: Callable[[], object],
     ) -> None:
         sig = _FileOpSignals()
         self._active_signals.append(sig)

@@ -35,6 +35,8 @@ class ControlBar(QFrame):
     frame_next_clicked = Signal()
     anim_speed_clicked = Signal()
     dual_page_toggled = Signal()
+    ab_compare_toggled = Signal()
+    star_pick_clicked = Signal()
     loupe_toggled = Signal()
     checkerboard_toggled = Signal(bool)
     folder_tree_toggled = Signal()
@@ -157,6 +159,20 @@ class ControlBar(QFrame):
         self._btn_dual.setChecked(dual_page_enabled)
         self._btn_dual.clicked.connect(self.dual_page_toggled.emit)
 
+        self._btn_ab = self._make_button(
+            "AB",
+            self._tr.tr("bar.ab_compare"),
+            checkable=True,
+        )
+        self._btn_ab.clicked.connect(self.ab_compare_toggled.emit)
+
+        self._btn_star = self._make_button(
+            "☆",
+            self._tr.tr("bar.star_pick"),
+            checkable=True,
+        )
+        self._btn_star.clicked.connect(self.star_pick_clicked.emit)
+
         self._btn_loupe = self._make_button(
             "🔍",
             self._tr.tr("bar.loupe"),
@@ -212,6 +228,8 @@ class ControlBar(QFrame):
         layout.addWidget(self._media_box)
         layout.addWidget(self._make_separator())
         layout.addWidget(self._btn_dual)
+        layout.addWidget(self._btn_ab)
+        layout.addWidget(self._btn_star)
         layout.addWidget(self._btn_loupe)
         layout.addWidget(self._btn_checker)
         layout.addWidget(self._btn_tree)
@@ -235,6 +253,7 @@ class ControlBar(QFrame):
             self._btn_zoom_in,
             self._btn_zoom_pct,
             self._btn_zoom_fit,
+            self._btn_star,
         ):
             btn.setEnabled(has_playlist)
 
@@ -297,6 +316,21 @@ class ControlBar(QFrame):
         self._btn_dual.blockSignals(True)
         self._btn_dual.setChecked(checked)
         self._btn_dual.blockSignals(False)
+
+    def set_ab_compare_checked(self, checked: bool) -> None:
+        self._btn_ab.blockSignals(True)
+        self._btn_ab.setChecked(checked)
+        self._btn_ab.blockSignals(False)
+
+    def set_star_rating(self, rating: int) -> None:
+        self._btn_star.blockSignals(True)
+        if rating > 0:
+            self._btn_star.setChecked(True)
+            self._btn_star.setText(f"★{rating}")
+        else:
+            self._btn_star.setChecked(False)
+            self._btn_star.setText("☆")
+        self._btn_star.blockSignals(False)
 
     def set_loupe_checked(self, checked: bool) -> None:
         self._btn_loupe.blockSignals(True)

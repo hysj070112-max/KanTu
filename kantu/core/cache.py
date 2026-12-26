@@ -48,6 +48,7 @@ class DecodedImage:
     page_count: int = 1
     page_index: int = 0
     raw_source_label: str = ""
+    icc_profile_name: str = ""
     is_raw_placeholder: bool = False
     can_upgrade_full_raw: bool = False
     error: str | None = None

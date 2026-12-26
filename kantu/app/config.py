@@ -74,6 +74,7 @@ class SortField(str, Enum):
     CTIME = "ctime"    # 创建时间
     SIZE = "size"      # 文件大小
     EXT = "ext"        # 文件扩展名类型
+    RATING = "rating"  # 星级评分（高星优先或低星优先）
     RANDOM = "random"  # 随机排序
 
 
@@ -122,11 +123,15 @@ class AppConfig:
     show_pixel_hud: bool = False
     loupe_zoom: float = 4.0
 
-    # 相机 RAW 解码与显示策略
+    # 相机 RAW 解码、ICC 色彩管理、RAW+JPG 成对与标星侧车策略
     raw_display_mode: RawDisplayMode = RawDisplayMode.LIBRAW
     raw_white_balance: RawWhiteBalance = RawWhiteBalance.CAMERA
     raw_auto_bright: bool = True           # True -> LibRaw no_auto_bright=False（默认开启，观感贴近 Windows 照片）
     raw_thumbnail_use_libraw: bool = False # 默认 False（缩略图使用内嵌预览提速），开启后缩略图也走 LibRaw 真实解码
+    icc_color_management: bool = True      # 默认开启：后台自动将 Display P3 / AdobeRGB / CMYK ICC 转至 sRGB 显示
+    pair_raw_jpeg: bool = False            # RAW+JPG 同名成对折叠与联动删除/重命名/分拣（快捷键 Alt+G 开关，G 切换）
+    pair_prefer_raw: bool = False          # 成对模式下默认主显文件：False=优先显示 JPG（最快），True=优先显示 RAW
+    sync_xmp_sidecar: bool = False         # 标星时同步读写标准 .xmp 侧车文件（兼容 Lightroom / Bridge，绝不改原图）
 
     # 幻灯片配置
     slideshow_interval_sec: float = 3.0
@@ -221,6 +226,11 @@ def get_default_config_path() -> Path:
     else:
         base_dir = Path.home() / ".config" / "KanTu"
     return base_dir / "config.json"
+
+
+def get_default_ratings_path() -> Path:
+    """返回默认星级与精选标记持久化路径 `%APPDATA%\\KanTu\\ratings.json`。"""
+    return get_default_config_path().with_name("ratings.json")
 
 
 def get_default_thumbnail_cache_dir() -> Path:
@@ -413,6 +423,14 @@ class ConfigManager:
             raw_auto_bright=bool(data.get("raw_auto_bright", defaults.raw_auto_bright)),
             raw_thumbnail_use_libraw=bool(
                 data.get("raw_thumbnail_use_libraw", defaults.raw_thumbnail_use_libraw)
+            ),
+            icc_color_management=bool(
+                data.get("icc_color_management", defaults.icc_color_management)
+            ),
+            pair_raw_jpeg=bool(data.get("pair_raw_jpeg", defaults.pair_raw_jpeg)),
+            pair_prefer_raw=bool(data.get("pair_prefer_raw", defaults.pair_prefer_raw)),
+            sync_xmp_sidecar=bool(
+                data.get("sync_xmp_sidecar", defaults.sync_xmp_sidecar)
             ),
             slideshow_interval_sec=slide_sec_f,
             slideshow_random=bool(

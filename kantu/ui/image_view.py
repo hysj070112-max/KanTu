@@ -103,6 +103,7 @@ class ImageView(QGraphicsView):
     """主图像渲染画布。"""
 
     zoom_changed = Signal(float)
+    viewport_synced_changed = Signal()
     transform_changed = Signal()
     animation_state_changed = Signal()
     loupe_state_changed = Signal(bool)
@@ -126,6 +127,7 @@ class ImageView(QGraphicsView):
         smooth_scaling: bool = True,
         show_pixel_hud: bool = False,
         loupe_zoom: float = 4.0,
+        show_welcome: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -214,9 +216,12 @@ class ImageView(QGraphicsView):
         self._scene.addItem(self._roi_item)
         self._apply_smooth_hint()
 
-        # 左键平移状态
+        # 左键平移与 AB 双视口同步状态
         self._is_panning: bool = False
         self._last_pan_pos: QPoint = QPoint()
+        self._applying_viewport_sync: bool = False
+        self._corner_badge_text: str = ""
+        self._corner_badge_accent: QColor = QColor("#38bdf8")
 
         # 超大图高清 ROI 定时器
         self._roi_debounce_timer = QTimer(self)
@@ -225,7 +230,10 @@ class ImageView(QGraphicsView):
         self._roi_debounce_timer.timeout.connect(self._emit_roi_if_needed)
 
         # 欢迎页浮层
+        self._show_welcome = show_welcome
         self._welcome_card = self._build_welcome_overlay()
+        if not self._show_welcome:
+            self._welcome_card.setVisible(False)
         self._reposition_welcome_card()
 
     @property
@@ -294,6 +302,98 @@ class ImageView(QGraphicsView):
     @property
     def is_pixel_hud_enabled(self) -> bool:
         return self._show_pixel_hud
+
+    @property
+    def current_decoded_image(self) -> DecodedImage | None:
+        return self._current_decoded
+
+    # -------------------- AB 双视口同步缩放/平移与角标 API --------------------
+
+    def set_corner_badge(self, text: str, accent_hex: str = "#38bdf8") -> None:
+        """设置或清空视口右上角状态胶囊（专用于 AB 对比模式区分 A 基准图 / B 对比图）。"""
+        clean = text.strip()
+        color = QColor(accent_hex)
+        if not color.isValid():
+            color = QColor("#38bdf8")
+        if self._corner_badge_text == clean and self._corner_badge_accent == color:
+            return
+        self._corner_badge_text = clean
+        self._corner_badge_accent = color
+        self.viewport().update()
+
+    def clear_image(self) -> None:
+        """清空当前画布像素内容（例如 AB 对比副视口退出或无目标图时）。"""
+        self._roi_debounce_timer.stop()
+        self._clear_roi_overlay()
+        self._stop_animation_internal()
+        self._current_decoded = None
+        self._secondary_decoded = None
+        self._is_dual_display = False
+        self._orig_width = 0
+        self._orig_height = 0
+        self._base_item.setPixmap(QPixmap())
+        self._secondary_item.setPixmap(QPixmap())
+        self._secondary_item.setVisible(False)
+        self._welcome_card.setVisible(self._show_welcome)
+        self.viewport().update()
+
+    def get_normalized_viewport_state(self) -> tuple[float, float, float, int, int, bool] | None:
+        """提取当前视口的归一化中心点 `(rel_cx, rel_cy)`、缩放倍率、原图尺寸与是否手动缩放。"""
+        if not self.has_image or self._orig_width <= 0 or self._orig_height <= 0:
+            return None
+        vp_center_scene = self.mapToScene(self.viewport().rect().center())
+        rel_cx = vp_center_scene.x() / float(self._orig_width)
+        rel_cy = vp_center_scene.y() / float(self._orig_height)
+        return (
+            rel_cx,
+            rel_cy,
+            self._zoom_factor,
+            self._orig_width,
+            self._orig_height,
+            self._manual_zoom_active or self._zoom_mode == ZoomMode.LOCKED,
+        )
+
+    def apply_synced_viewport_state(
+        self,
+        rel_cx: float,
+        rel_cy: float,
+        source_zoom: float,
+        source_orig_w: int,
+        source_orig_h: int,
+        is_manual_zoom: bool,
+    ) -> None:
+        """由外部同步另一个对比视口的归一化中心点与等效视觉放大倍率（零循环信号反弹）。"""
+        if not self.has_image or self._orig_width <= 0 or self._orig_height <= 0:
+            return
+        self._applying_viewport_sync = True
+        try:
+            if not is_manual_zoom:
+                self._manual_zoom_active = False
+                self._apply_auto_zoom()
+            else:
+                width_ratio = (
+                    float(source_orig_w) / float(self._orig_width)
+                    if source_orig_w > 0
+                    else 1.0
+                )
+                target_zoom = max(
+                    MIN_ZOOM_FACTOR,
+                    min(MAX_ZOOM_FACTOR, source_zoom * width_ratio),
+                )
+                self._manual_zoom_active = True
+                self._zoom_factor = target_zoom
+                self._apply_smooth_hint()
+                self.setTransform(self._compose_view_transform(target_zoom))
+                self.centerOn(rel_cx * self._orig_width, rel_cy * self._orig_height)
+                self._check_full_raw_upgrade_needed()
+                self._schedule_roi_check()
+            self.viewport().update()
+        finally:
+            self._applying_viewport_sync = False
+
+    def _notify_viewport_synced(self) -> None:
+        if not self._applying_viewport_sync and self.has_image:
+            self.viewport_synced_changed.emit()
 
     # -------------------- 放大镜与像素拾色控制 --------------------
 
@@ -842,6 +942,7 @@ class ImageView(QGraphicsView):
         self.verticalScrollBar().setValue(self.verticalScrollBar().value() + delta.y())
 
         self.zoom_changed.emit(self._zoom_factor)
+        self._notify_viewport_synced()
         self._check_full_raw_upgrade_needed()
         self._schedule_roi_check()
 
@@ -888,6 +989,10 @@ class ImageView(QGraphicsView):
             self._draw_loupe_lens(painter)
         elif self._show_pixel_hud and self.has_image:
             self._draw_pixel_hud_pill(painter)
+
+        # 2.5 AB 对比模式右上角视图身份角标（如 "A · P1011121.JPG · 200%"）
+        if self._corner_badge_text:
+            self._draw_corner_badge(painter)
 
         # 3. 损坏或不支持文件的错误说明卡片
         decoded = self._current_decoded
@@ -1111,6 +1216,39 @@ class ImageView(QGraphicsView):
         )
         painter.restore()
 
+    def _draw_corner_badge(self, painter: QPainter) -> None:
+        """在视口右上角绘制紧凑半透明 AB 对比身份角标。"""
+        painter.save()
+        painter.resetTransform()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        badge_font = QFont("Microsoft YaHei UI", 9)
+        badge_font.setBold(True)
+        painter.setFont(badge_font)
+        fm = QFontMetrics(badge_font)
+
+        pct = round(self._zoom_factor * 100) if self.has_image else 0
+        full_txt = f"{self._corner_badge_text}  ·  {pct}%" if pct > 0 else self._corner_badge_text
+        max_w = max(120, self.viewport().width() - 32)
+        elided = fm.elidedText(full_txt, Qt.TextElideMode.ElideMiddle, max_w - 22)
+        tw = fm.horizontalAdvance(elided)
+        pill_w = tw + 22
+        pill_h = 26
+        pill_x = max(12, self.viewport().width() - pill_w - 14)
+        pill_y = 14
+        rect = QRect(pill_x, pill_y, pill_w, pill_h)
+
+        painter.setBrush(QColor(18, 20, 26, 224))
+        border_c = QColor(self._corner_badge_accent)
+        border_c.setAlpha(185)
+        painter.setPen(QPen(border_c, 1.2))
+        painter.drawRoundedRect(rect, 6, 6)
+
+        painter.setPen(self._corner_badge_accent)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, elided)
+        painter.restore()
+
     # -------------------- 鼠标与键盘事件 --------------------
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
@@ -1194,6 +1332,7 @@ class ImageView(QGraphicsView):
                 self.verticalScrollBar().setValue(
                     self.verticalScrollBar().value() - delta.y()
                 )
+                self._notify_viewport_synced()
                 self._schedule_roi_check()
             if self.is_loupe_active or self._show_pixel_hud:
                 self.viewport().update()
@@ -1369,6 +1508,7 @@ class ImageView(QGraphicsView):
         if center_scene and self._orig_width > 0 and self._orig_height > 0:
             self.centerOn(self._orig_width / 2.0, self._orig_height / 2.0)
         self.zoom_changed.emit(self._zoom_factor)
+        self._notify_viewport_synced()
         self._check_full_raw_upgrade_needed()
 
     def _check_full_raw_upgrade_needed(self) -> None:

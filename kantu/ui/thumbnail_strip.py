@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Final
 
 from PySide6.QtCore import (
@@ -154,6 +155,12 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
         self._is_dark = is_dark
         self._checker_brush = _make_mini_checker_brush(5)
         self._caption_font = QFont("Microsoft YaHei UI", 8)
+        self._badge_font = QFont("Segoe UI", 7)
+        self._badge_font.setBold(True)
+        self._rating_getter: Callable[[FileEntry], int] | None = None
+
+    def set_rating_getter(self, getter: Callable[[FileEntry], int] | None) -> None:
+        self._rating_getter = getter
 
     def set_cell_size(self, size: QSize) -> None:
         self._cell_size = size
@@ -235,6 +242,32 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
                 Qt.AlignmentFlag.AlignCenter,
                 f"#{index.row() + 1}",
             )
+
+        # 2.5 右上角 RAW+JPG 成对角标与左上角金色星标角标
+        if entry.is_paired and img_area.width() > 36:
+            badge_txt = entry.pair_badge_text
+            painter.setFont(self._badge_font)
+            bw = painter.fontMetrics().horizontalAdvance(badge_txt) + 8
+            bh = 15
+            b_rect = QRect(img_area.right() - bw - 1, img_area.top() + 1, bw, bh)
+            painter.setBrush(QColor(14, 116, 144, 218))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(b_rect, 3, 3)
+            painter.setPen(QColor("#e0f2fe"))
+            painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+
+        rating_val = self._rating_getter(entry) if self._rating_getter is not None else 0
+        if rating_val > 0 and img_area.width() > 30:
+            star_txt = "★" * min(5, rating_val)
+            painter.setFont(self._badge_font)
+            sw = painter.fontMetrics().horizontalAdvance(star_txt) + 8
+            sh = 15
+            s_rect = QRect(img_area.left() + 1, img_area.top() + 1, sw, sh)
+            painter.setBrush(QColor(24, 20, 12, 215))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(s_rect, 3, 3)
+            painter.setPen(QColor("#fbbf24"))
+            painter.drawText(s_rect, Qt.AlignmentFlag.AlignCenter, star_txt)
 
         # 3. 底部文件名标签
         caption_rect = QRect(
@@ -349,6 +382,15 @@ class ThumbnailStrip(QFrame):
 
     def set_dark_mode(self, is_dark: bool) -> None:
         self._delegate.set_dark_mode(is_dark)
+        self._list_view.viewport().update()
+
+    def set_rating_getter(self, getter: Callable[[FileEntry], int] | None) -> None:
+        """注入星级查询函数，用于在缩略图左上角叠加显示金色星标。"""
+        self._delegate.set_rating_getter(getter)
+        self._list_view.viewport().update()
+
+    def refresh_badges(self) -> None:
+        """星级或 RAW+JPG 成对状态变化后即时重绘缩略图卡片角标。"""
         self._list_view.viewport().update()
 
     def set_entries(self, entries: list[FileEntry], current_index: int = -1) -> None:

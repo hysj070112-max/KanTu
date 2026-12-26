@@ -32,7 +32,16 @@ from PySide6.QtCore import (
     QThreadPool,
     Signal,
 )
-from PySide6.QtGui import QColor, QImage, QImageIOHandler, QImageReader, QPainter, QPen, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QColorSpace,
+    QImage,
+    QImageIOHandler,
+    QImageReader,
+    QPainter,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtSvg import QSvgRenderer
 
 from kantu.app.config import RawDisplayMode, RawWhiteBalance
@@ -225,6 +234,105 @@ def _describe_qimage_color_mode(qimg: QImage) -> str:
     if qimg.hasAlphaChannel():
         return "RGBA (32-bit 透明)"
     return f"RGB ({max(24, qimg.depth())}-bit)"
+
+
+def _is_srgb_profile_description(desc: str) -> bool:
+    """判断 ICC 描述名是否已属于标准 sRGB 色彩空间。"""
+    low = desc.strip().casefold()
+    if not low:
+        return False
+    return (
+        low in ("srgb", "srgb iec61966-2.1", "srgb built-in", "srgb color space profile")
+        or (low.startswith("srgb") and "p3" not in low and "adobe" not in low and "linear" not in low)
+    )
+
+
+def _apply_qt_icc_to_srgb(qimg: QImage, enable_icc: bool) -> tuple[QImage, str]:
+    """在工作线程中检测并转换 Qt QImage 内嵌 ICC 广色域配置（如 Display P3 / AdobeRGB）至 sRGB。"""
+    cs = qimg.colorSpace()
+    if not cs.isValid():
+        return (qimg, "")
+
+    desc = cs.description().strip()
+    srgb_cs = QColorSpace(QColorSpace.NamedColorSpace.SRgb)
+    is_already_srgb = (
+        cs == srgb_cs
+        or (
+            cs.primaries() == QColorSpace.Primaries.SRgb
+            and cs.transferFunction() == QColorSpace.TransferFunction.SRgb
+        )
+    )
+    if is_already_srgb:
+        return (qimg, desc or "sRGB")
+
+    label_base = desc or "自定义 ICC"
+    if not enable_icc:
+        return (qimg, f"{label_base}（未转换）")
+
+    work = qimg
+    if work.format() in (
+        QImage.Format.Format_Indexed8,
+        QImage.Format.Format_Mono,
+        QImage.Format.Format_MonoLSB,
+    ):
+        work = work.convertToFormat(
+            QImage.Format.Format_ARGB32 if work.hasAlphaChannel() else QImage.Format.Format_RGB32
+        )
+        work.setColorSpace(cs)
+
+    converted = work.convertedToColorSpace(srgb_cs)
+    if not converted.isNull():
+        return (converted, f"{label_base} → sRGB")
+    return (qimg, label_base)
+
+
+def _apply_pil_icc_to_srgb(pil_img: Image.Image, enable_icc: bool) -> tuple[Image.Image, str]:
+    """在工作线程中使用 LittleCMS (PIL.ImageCms) 检测并转换非 sRGB 内嵌 ICC 广色域图像至 sRGB。"""
+    icc_raw = pil_img.info.get("icc_profile")
+    if not isinstance(icc_raw, (bytes, bytearray)) or not icc_raw:
+        return (pil_img, "")
+
+    try:
+        from PIL import ImageCms
+
+        src_prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_raw))
+        desc = (ImageCms.getProfileDescription(src_prof) or "").strip()
+    except Exception:
+        return (pil_img, "Embedded ICC")
+
+    label_base = desc or "Embedded ICC"
+    if pil_img.mode != "CMYK" and _is_srgb_profile_description(label_base):
+        return (pil_img, label_base)
+
+    if not enable_icc:
+        return (pil_img, f"{label_base}（未转换）")
+
+    try:
+        from PIL import ImageCms
+
+        srgb_prof = ImageCms.createProfile("sRGB")
+        has_alpha = (
+            pil_img.mode in ("RGBA", "LA", "PA", "RGBa")
+            or (pil_img.mode == "P" and "transparency" in pil_img.info)
+        )
+        src_for_cms = pil_img
+        if pil_img.mode == "P":
+            src_for_cms = pil_img.convert("RGBA" if has_alpha else "RGB")
+        elif pil_img.mode in ("1", "I", "I;16", "I;16L", "I;16B", "F"):
+            return (pil_img, label_base)
+
+        out_mode = "RGBA" if has_alpha else "RGB"
+        converted = ImageCms.profileToProfile(
+            src_for_cms,
+            src_prof,
+            srgb_prof,
+            outputMode=out_mode,
+        )
+        if converted is not None:
+            return (converted, f"{label_base} → sRGB")
+    except Exception:
+        pass
+    return (pil_img, label_base)
 
 
 def create_error_placeholder_image(width: int = 480, height: int = 320) -> QImage:
@@ -451,6 +559,7 @@ def _decode_multipage_tiff(
     page_index: int,
     max_preview_dim: int,
     cancel_check: Callable[[], bool] | None,
+    icc_enabled: bool = True,
 ) -> DecodedImage | None:
     """检测并按需解码多页 TIFF 的第 `page_index` 页；若仅单页且 `page_index==0` 可返回 None 走常规通道。"""
     _check_cancel(cancel_check)
@@ -479,10 +588,13 @@ def _decode_multipage_tiff(
         )
 
         working = src_img.copy()
+        if "icc_profile" in src_img.info and "icc_profile" not in working.info:
+            working.info["icc_profile"] = src_img.info["icc_profile"]
         if is_huge:
             working.thumbnail((max_preview_dim, max_preview_dim), Image.Resampling.BILINEAR)
         if orientation != 1:
             working = _apply_pil_orientation(working, orientation)
+        working, icc_label = _apply_pil_icc_to_srgb(working, icc_enabled)
         _check_cancel(cancel_check)
         qimg = _pil_to_qimage(working)
 
@@ -498,6 +610,7 @@ def _decode_multipage_tiff(
             is_animated=False,
             page_count=n_pages,
             page_index=clamped_page,
+            icc_profile_name=icc_label,
         )
 
 
@@ -823,8 +936,9 @@ def _decode_with_qt(
     file_size: int,
     max_preview_dim: int,
     cancel_check: Callable[[], bool] | None,
+    icc_enabled: bool = True,
 ) -> DecodedImage | None:
-    """优先使用 Qt C++ QImageReader 高速解码静态单帧图像。"""
+    """优先使用 Qt C++ QImageReader 高速解码静态单帧图像，并在后台自动应用 ICC 色彩管理。"""
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     if not reader.canRead():
@@ -867,6 +981,7 @@ def _decode_with_qt(
         return None
 
     _check_cancel(cancel_check)
+    qimg, icc_label = _apply_qt_icc_to_srgb(qimg, icc_enabled)
     if orig_w <= 0 or orig_h <= 0:
         orig_w, orig_h = qimg.width(), qimg.height()
 
@@ -879,6 +994,7 @@ def _decode_with_qt(
         format_name=fmt_name,
         color_mode=_describe_qimage_color_mode(qimg),
         is_downsampled=is_downsampled,
+        icc_profile_name=icc_label,
     )
 
 
@@ -887,12 +1003,14 @@ def _decode_with_pillow(
     file_size: int,
     max_preview_dim: int,
     cancel_check: Callable[[], bool] | None,
+    icc_enabled: bool = True,
 ) -> DecodedImage:
-    """使用 Pillow 解码（覆盖 TGA、PSD、CMYK JPEG、16 位 TIFF、HEIC/AVIF 等）。"""
+    """使用 Pillow 解码（覆盖 TGA、PSD、CMYK JPEG、16 位 TIFF、HEIC/AVIF 等）并应用 ICC 转换。"""
     _check_cancel(cancel_check)
     with Image.open(path) as src_img:
         fmt_name = (src_img.format or path.suffix.lstrip(".") or "IMAGE").upper()
         color_desc = _describe_pil_mode(src_img.mode)
+        icc_bytes = src_img.info.get("icc_profile")
         exif = src_img.getexif()
         orientation = int(exif.get(0x0112, 1))
         swapped = orientation in (5, 6, 7, 8)
@@ -916,6 +1034,9 @@ def _decode_with_pillow(
             working.thumbnail((max_preview_dim, max_preview_dim), Image.Resampling.BILINEAR)
             if orientation != 1:
                 working = _apply_pil_orientation(working, orientation)
+            if icc_bytes is not None and "icc_profile" not in working.info:
+                working.info["icc_profile"] = icc_bytes
+            working, icc_label = _apply_pil_icc_to_srgb(working, icc_enabled)
             _check_cancel(cancel_check)
             qimg = _pil_to_qimage(working)
         else:
@@ -926,6 +1047,9 @@ def _decode_with_pillow(
                 else src_img
             )
             orig_w, orig_h = transposed.width, transposed.height
+            if icc_bytes is not None and "icc_profile" not in transposed.info:
+                transposed.info["icc_profile"] = icc_bytes
+            transposed, icc_label = _apply_pil_icc_to_srgb(transposed, icc_enabled)
             _check_cancel(cancel_check)
             qimg = _pil_to_qimage(transposed)
 
@@ -938,6 +1062,7 @@ def _decode_with_pillow(
             format_name=fmt_name,
             color_mode=color_desc,
             is_downsampled=is_huge,
+            icc_profile_name=icc_label,
         )
 
 
@@ -951,8 +1076,9 @@ def _decode_from_memory_bytes(
     cancel_check: Callable[[], bool] | None,
     raw_options: RawDecodeOptions | None = None,
     raw_full_size: bool = False,
+    icc_enabled: bool = True,
 ) -> DecodedImage:
-    """直接从内存字节流解码压缩包（ZIP / CBZ）内的单张图片，全程零临时文件落盘。"""
+    """直接从内存字节流解码压缩包（ZIP / CBZ / 7Z / CB7 / RAR / CBR）内的单张图片，全程零临时文件落盘。"""
     _check_cancel(cancel_check)
 
     if member_ext in (".svg", ".svgz"):
@@ -1026,6 +1152,7 @@ def _decode_from_memory_bytes(
             qimg = reader.read()
             qbuf.close()
             if not qimg.isNull():
+                qimg, icc_label = _apply_qt_icc_to_srgb(qimg, icc_enabled)
                 if orig_w <= 0 or orig_h <= 0:
                     orig_w, orig_h = qimg.width(), qimg.height()
                 return DecodedImage(
@@ -1037,6 +1164,7 @@ def _decode_from_memory_bytes(
                     format_name=member_ext.lstrip(".").upper() or "IMAGE",
                     color_mode=_describe_qimage_color_mode(qimg),
                     is_downsampled=is_down,
+                    icc_profile_name=icc_label,
                 )
 
     # Pillow 内存流回退（覆盖压缩包内动图 GIF/WebP、多页 TIFF、PSD、TGA、HEIC 等）
@@ -1086,10 +1214,13 @@ def _decode_from_memory_bytes(
             or orig_w * orig_h > HUGE_IMAGE_PIXELS_THRESHOLD
         )
         work = src_img.copy()
+        if "icc_profile" in src_img.info and "icc_profile" not in work.info:
+            work.info["icc_profile"] = src_img.info["icc_profile"]
         if is_huge:
             work.thumbnail((max_preview_dim, max_preview_dim), Image.Resampling.BILINEAR)
         if orient != 1:
             work = _apply_pil_orientation(work, orient)
+        work, icc_label = _apply_pil_icc_to_srgb(work, icc_enabled)
         _check_cancel(cancel_check)
         qimg = _pil_to_qimage(work)
         return DecodedImage(
@@ -1103,6 +1234,7 @@ def _decode_from_memory_bytes(
             is_downsampled=is_huge,
             page_count=n_frames,
             page_index=target_page,
+            icc_profile_name=icc_label,
         )
 
 
@@ -1113,11 +1245,12 @@ def decode_image_file(
     page_index: int = 0,
     raw_options: RawDecodeOptions | None = None,
     raw_full_size: bool = False,
+    icc_enabled: bool = True,
 ) -> DecodedImage:
-    """统一同步解码入口（同时支持本地磁盘文件与 ZIP/CBZ 压缩包内虚拟路径）。"""
+    """统一同步解码入口（同时支持本地磁盘文件与 ZIP/CBZ/7Z/CB7/RAR/CBR 压缩包内虚拟路径）。"""
     _check_cancel(cancel_check)
 
-    # 分支 A：ZIP / CBZ 压缩包内部虚拟条目免解压内存解码
+    # 分支 A：压缩包内部虚拟条目免解压内存解码
     if is_archive_member_path(path):
         split_res = split_archive_member_path(path)
         member_ext = Path(split_res[1]).suffix.lower() if split_res else ""
@@ -1143,6 +1276,7 @@ def decode_image_file(
                 cancel_check=cancel_check,
                 raw_options=raw_options,
                 raw_full_size=raw_full_size,
+                icc_enabled=icc_enabled,
             )
         except _DecodeCancelledError:
             raise
@@ -1212,17 +1346,30 @@ def decode_image_file(
                 page_index=page_index,
                 max_preview_dim=max_preview_dim,
                 cancel_check=cancel_check,
+                icc_enabled=icc_enabled,
             )
             if tiff_decoded is not None and tiff_decoded.is_valid:
                 return tiff_decoded
 
         # 3. 常规单帧静态图像优先走高速 Qt QImageReader，特殊格式走 Pillow
         if ext not in (".psd", ".tga", ".heic", ".heif", ".avif", ".hif"):
-            qt_decoded = _decode_with_qt(path, file_size, max_preview_dim, cancel_check)
+            qt_decoded = _decode_with_qt(
+                path,
+                file_size,
+                max_preview_dim,
+                cancel_check,
+                icc_enabled=icc_enabled,
+            )
             if qt_decoded is not None and qt_decoded.is_valid:
                 return qt_decoded
 
-        return _decode_with_pillow(path, file_size, max_preview_dim, cancel_check)
+        return _decode_with_pillow(
+            path,
+            file_size,
+            max_preview_dim,
+            cancel_check,
+            icc_enabled=icc_enabled,
+        )
 
     except _DecodeCancelledError:
         raise
@@ -1308,13 +1455,15 @@ def make_image_cache_key(
     page_index: int = 0,
     raw_options: RawDecodeOptions | None = None,
     raw_stage: str = "half",
+    icc_enabled: bool = True,
 ) -> str:
-    """计算内存 LRU 缓存键；对 RAW 文件附加 `解码器版本号 + 显示模式 + 白平衡/自动亮度 + 解码阶段`。"""
+    """计算内存 LRU 缓存键；对 RAW 文件附加解码器签名，对常规图在关闭 ICC 时隔离缓存键。"""
     base = normalize_path_key(path)
     if is_raw_path(path):
         opts = raw_options or RawDecodeOptions()
         return f"{base}#raw={opts.cache_signature(stage=raw_stage)}"
-    return base if page_index <= 0 else f"{base}#page={page_index}"
+    key = base if page_index <= 0 else f"{base}#page={page_index}"
+    return key if icc_enabled else f"{key}#icc=0"
 
 
 def _make_cache_key(
@@ -1322,12 +1471,14 @@ def _make_cache_key(
     page_index: int = 0,
     raw_options: RawDecodeOptions | None = None,
     raw_stage: str = "half",
+    icc_enabled: bool = True,
 ) -> str:
     return make_image_cache_key(
         path=path,
         page_index=page_index,
         raw_options=raw_options,
         raw_stage=raw_stage,
+        icc_enabled=icc_enabled,
     )
 
 
@@ -1384,6 +1535,7 @@ class _ImageDecodeRunnable(QRunnable):
         cache_key: str,
         is_primary: bool,
         raw_options: RawDecodeOptions,
+        icc_enabled: bool,
         cache: LRUMemoryCache[str, DecodedImage],
         cancel_event: threading.Event,
         signals: _DecodeSignals | None,
@@ -1396,6 +1548,7 @@ class _ImageDecodeRunnable(QRunnable):
         self._cache_key = cache_key
         self._is_primary = is_primary
         self._raw_options = raw_options
+        self._icc_enabled = icc_enabled
         self._cache = cache
         self._cancel_event = cancel_event
         self._signals = signals
@@ -1429,6 +1582,7 @@ class _ImageDecodeRunnable(QRunnable):
                 page_index=self._page_index,
                 raw_options=self._raw_options,
                 raw_full_size=False,
+                icc_enabled=self._icc_enabled,
             )
         except _DecodeCancelledError:
             return
@@ -1511,6 +1665,7 @@ class _DualImageDecodeRunnable(QRunnable):
         first_path: Path,
         second_path: Path,
         raw_options: RawDecodeOptions,
+        icc_enabled: bool,
         cache: LRUMemoryCache[str, DecodedImage],
         cancel_event: threading.Event,
         signals: _DecodeSignals,
@@ -1521,17 +1676,22 @@ class _DualImageDecodeRunnable(QRunnable):
         self._first_path = first_path
         self._second_path = second_path
         self._raw_options = raw_options
+        self._icc_enabled = icc_enabled
         self._cache = cache
         self._cancel_event = cancel_event
         self._signals = signals
 
     def _load_one(self, path: Path) -> DecodedImage:
         if is_raw_path(path) and self._raw_options.display_mode == RawDisplayMode.LIBRAW:
-            full_k = _make_cache_key(path, 0, self._raw_options, raw_stage="full")
+            full_k = _make_cache_key(
+                path, 0, self._raw_options, raw_stage="full", icc_enabled=self._icc_enabled
+            )
             c_full = self._cache.get(full_k)
             if c_full is not None:
                 return c_full
-        ckey = _make_cache_key(path, 0, self._raw_options, raw_stage="half")
+        ckey = _make_cache_key(
+            path, 0, self._raw_options, raw_stage="half", icc_enabled=self._icc_enabled
+        )
         cached = self._cache.get(ckey)
         if cached is not None:
             return cached
@@ -1540,6 +1700,7 @@ class _DualImageDecodeRunnable(QRunnable):
             cancel_check=self._cancel_event.is_set,
             raw_options=self._raw_options,
             raw_full_size=False,
+            icc_enabled=self._icc_enabled,
         )
         if decoded.is_valid and not self._cancel_event.is_set():
             self._cache.put(ckey, decoded, decoded.byte_size)
@@ -1611,9 +1772,10 @@ class _RoiDecodeRunnable(QRunnable):
 
 
 class AsyncImageEngine(QObject):
-    """主图异步解码、RAW 三阶段渐进式升级、LRU 内存缓存与前后邻居预加载调度引擎。"""
+    """主图异步解码、RAW 三阶段渐进式升级、AB 对比副图解码、LRU 内存缓存与前后邻居预加载调度引擎。"""
 
     image_ready = Signal(object)                   # DecodedImage（含 RAW 占位 -> 半尺寸 -> 全尺寸渐进升级）
+    compare_image_ready = Signal(object)           # DecodedImage（AB 细节对比右侧视口专用）
     dual_images_ready = Signal(object, object)     # DecodedImage (page 1), DecodedImage (page 2)
     roi_patch_ready = Signal(Path, QRect, QImage)  # path, clamped_rect, patch_image
 
@@ -1621,10 +1783,12 @@ class AsyncImageEngine(QObject):
         self,
         cache_limit_mb: int = 512,
         raw_options: RawDecodeOptions | None = None,
+        icc_enabled: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._raw_options: RawDecodeOptions = raw_options or RawDecodeOptions()
+        self._icc_enabled: bool = icc_enabled
         self._cache: LRUMemoryCache[str, DecodedImage] = LRUMemoryCache(
             max_bytes=cache_limit_mb * 1024 * 1024
         )
@@ -1635,7 +1799,7 @@ class AsyncImageEngine(QObject):
         self._fast_pool.setMaxThreadCount(2)
 
         self._pool = QThreadPool(self)
-        self._pool.setMaxThreadCount(max(2, min(3, cpu_count)))
+        self._pool.setMaxThreadCount(max(2, min(4, cpu_count)))
 
         self._preload_pool = QThreadPool(self)
         self._preload_pool.setMaxThreadCount(max(1, min(2, cpu_count // 2)))
@@ -1647,6 +1811,15 @@ class AsyncImageEngine(QObject):
         self._current_stage: int = 0  # 0=未上屏, 1=RAW内嵌占位, 2=常规/半尺寸LibRaw, 3=全尺寸LibRaw
         self._cancel_event: threading.Event | None = None
         self._active_signals: dict[int, _DecodeSignals] = {}
+
+        # AB 细节对比副视口 B 独立代次状态（共享 LRU 内存缓存，绝不干扰主视口 A）
+        self._compare_generation: int = 0
+        self._compare_stage: int = 0
+        self._compare_cancel_event: threading.Event | None = None
+        self._active_compare_signals: dict[int, _DecodeSignals] = {}
+        self._compare_full_inflight_gen: int = -1
+        self._compare_full_cancel_event: threading.Event | None = None
+        self._active_compare_full_signals: dict[int, _DecodeSignals] = {}
 
         self._full_raw_inflight_gen: int = -1
         self._full_raw_cancel_event: threading.Event | None = None
@@ -1665,6 +1838,10 @@ class AsyncImageEngine(QObject):
         return self._raw_options
 
     @property
+    def icc_enabled(self) -> bool:
+        return self._icc_enabled
+
+    @property
     def is_full_raw_decoding(self) -> bool:
         """当前代次是否正在后台执行第三步 RAW 全尺寸精解。"""
         return self._full_raw_inflight_gen == self._generation and self._generation > 0
@@ -1673,12 +1850,21 @@ class AsyncImageEngine(QObject):
         """更新 RAW 解码策略（缓存键自带模式与参数签名，旧模式缓存自动隔离失效）。"""
         self._raw_options = options
 
+    def set_icc_enabled(self, enabled: bool) -> None:
+        """动态开关 ICC 广色域色彩管理（缓存键自动隔离，支持原图与转换图零闪烁对比）。"""
+        self._icc_enabled = bool(enabled)
+
     def set_cache_limit_mb(self, limit_mb: int) -> None:
         self._cache.set_max_bytes(max(64, limit_mb) * 1024 * 1024)
 
     def invalidate_path(self, path: Path) -> None:
-        self._cache.remove(_make_cache_key(path, 0, self._raw_options, raw_stage="half"))
-        self._cache.remove(_make_cache_key(path, 0, self._raw_options, raw_stage="full"))
+        for icc_flag in (True, False):
+            self._cache.remove(
+                _make_cache_key(path, 0, self._raw_options, raw_stage="half", icc_enabled=icc_flag)
+            )
+            self._cache.remove(
+                _make_cache_key(path, 0, self._raw_options, raw_stage="full", icc_enabled=icc_flag)
+            )
         self._cache.remove(
             _make_cache_key(
                 path,
@@ -1712,12 +1898,24 @@ class AsyncImageEngine(QObject):
         # 若该 RAW 的全尺寸解码结果已在 LRU 缓存中，直接 0ms 一步到位呈现全尺寸真实画面
         cached: DecodedImage | None = None
         if is_libraw_target:
-            full_key = _make_cache_key(target_path, page_index, self._raw_options, raw_stage="full")
+            full_key = _make_cache_key(
+                target_path,
+                page_index,
+                self._raw_options,
+                raw_stage="full",
+                icc_enabled=self._icc_enabled,
+            )
             cached = self._cache.get(full_key)
             if cached is not None:
                 self._current_stage = 3
 
-        target_key = _make_cache_key(target_path, page_index, self._raw_options, raw_stage="half")
+        target_key = _make_cache_key(
+            target_path,
+            page_index,
+            self._raw_options,
+            raw_stage="half",
+            icc_enabled=self._icc_enabled,
+        )
         if cached is None:
             cached = self._cache.get(target_key)
             if cached is not None:
@@ -1751,6 +1949,7 @@ class AsyncImageEngine(QObject):
                 cache_key=target_key,
                 is_primary=True,
                 raw_options=self._raw_options,
+                icc_enabled=self._icc_enabled,
                 cache=self._cache,
                 cancel_event=cancel_event,
                 signals=sig,
@@ -1765,6 +1964,134 @@ class AsyncImageEngine(QObject):
             )
 
         return hit
+
+    def request_compare_image(self, target_path: Path) -> bool:
+        """AB 细节对比右侧视口 B 异步解码请求（共享 LRU 缓存并支持 RAW 渐进式上屏）。"""
+        self.cancel_compare_pending()
+        self._compare_generation += 1
+        comp_gen = self._compare_generation
+        self._compare_stage = 0
+        cancel_event = threading.Event()
+        self._compare_cancel_event = cancel_event
+
+        is_libraw_target = (
+            RAWPY_AVAILABLE
+            and is_raw_path(target_path)
+            and self._raw_options.display_mode == RawDisplayMode.LIBRAW
+        )
+
+        cached: DecodedImage | None = None
+        if is_libraw_target:
+            full_key = _make_cache_key(
+                target_path, 0, self._raw_options, raw_stage="full", icc_enabled=self._icc_enabled
+            )
+            cached = self._cache.get(full_key)
+            if cached is not None:
+                self._compare_stage = 3
+
+        target_key = _make_cache_key(
+            target_path, 0, self._raw_options, raw_stage="half", icc_enabled=self._icc_enabled
+        )
+        if cached is None:
+            cached = self._cache.get(target_key)
+            if cached is not None:
+                self._compare_stage = 2
+
+        if cached is not None:
+            self.compare_image_ready.emit(cached)
+            return True
+
+        sig = _DecodeSignals()
+        sig.placeholder_ready.connect(self._on_compare_placeholder_ready)
+        sig.primary_ready.connect(self._on_compare_primary_ready)
+        self._active_compare_signals[comp_gen] = sig
+
+        if is_libraw_target:
+            self._fast_pool.start(
+                _RawPlaceholderRunnable(
+                    generation=comp_gen,
+                    path=target_path,
+                    cancel_event=cancel_event,
+                    signals=sig,
+                ),
+                180,
+            )
+
+        self._pool.start(
+            _ImageDecodeRunnable(
+                generation=comp_gen,
+                path=target_path,
+                page_index=0,
+                cache_key=target_key,
+                is_primary=True,
+                raw_options=self._raw_options,
+                icc_enabled=self._icc_enabled,
+                cache=self._cache,
+                cancel_event=cancel_event,
+                signals=sig,
+            ),
+            95,
+        )
+        return False
+
+    def request_compare_full_raw(self, target_path: Path) -> str:
+        """AB 对比右侧视口 B 放大至 ≥100% 时按需升级全尺寸 LibRaw 精解。"""
+        if (
+            not RAWPY_AVAILABLE
+            or not is_raw_path(target_path)
+            or self._raw_options.display_mode != RawDisplayMode.LIBRAW
+            or self._compare_generation <= 0
+        ):
+            return "ignored"
+        if self._compare_stage >= 3:
+            return "hit"
+
+        full_key = _make_cache_key(
+            target_path, 0, self._raw_options, raw_stage="full", icc_enabled=self._icc_enabled
+        )
+        cached_full = self._cache.get(full_key)
+        if cached_full is not None:
+            self._compare_stage = 3
+            self._compare_full_inflight_gen = -1
+            self.compare_image_ready.emit(cached_full)
+            return "hit"
+
+        if self._compare_full_inflight_gen == self._compare_generation:
+            return "inflight"
+
+        if self._compare_full_cancel_event is not None:
+            self._compare_full_cancel_event.set()
+        comp_gen = self._compare_generation
+        self._compare_full_inflight_gen = comp_gen
+        full_cancel = threading.Event()
+        self._compare_full_cancel_event = full_cancel
+
+        sig = _DecodeSignals()
+        sig.full_raw_ready.connect(self._on_compare_full_raw_ready)
+        self._active_compare_full_signals[comp_gen] = sig
+
+        self._detail_pool.start(
+            _RawFullDecodeRunnable(
+                generation=comp_gen,
+                path=target_path,
+                cache_key=full_key,
+                raw_options=self._raw_options,
+                cache=self._cache,
+                cancel_event=full_cancel,
+                signals=sig,
+            ),
+            55,
+        )
+        return "started"
+
+    def cancel_compare_pending(self) -> None:
+        if self._compare_cancel_event is not None:
+            self._compare_cancel_event.set()
+            self._compare_cancel_event = None
+        if self._compare_full_cancel_event is not None:
+            self._compare_full_cancel_event.set()
+            self._compare_full_cancel_event = None
+        self._compare_full_inflight_gen = -1
 
     def request_full_raw(self, target_path: Path) -> str:
         """渐进式第三步：仅在缩放到 ≥100% 或使用放大镜时请求后台 LibRaw 全尺寸 AHD 解码。
@@ -1831,8 +2158,12 @@ class AsyncImageEngine(QObject):
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
 
-        k1 = _make_cache_key(first_path, 0, self._raw_options, raw_stage="half")
-        k2 = _make_cache_key(second_path, 0, self._raw_options, raw_stage="half")
+        k1 = _make_cache_key(
+            first_path, 0, self._raw_options, raw_stage="half", icc_enabled=self._icc_enabled
+        )
+        k2 = _make_cache_key(
+            second_path, 0, self._raw_options, raw_stage="half", icc_enabled=self._icc_enabled
+        )
         c1 = self._cache.get(k1)
         c2 = self._cache.get(k2)
         both_hit = c1 is not None and c2 is not None
@@ -1849,6 +2180,7 @@ class AsyncImageEngine(QObject):
                 first_path=first_path,
                 second_path=second_path,
                 raw_options=self._raw_options,
+                icc_enabled=self._icc_enabled,
                 cache=self._cache,
                 cancel_event=cancel_event,
                 signals=sig,
@@ -1928,6 +2260,7 @@ class AsyncImageEngine(QObject):
 
     def shutdown(self) -> None:
         self.cancel_pending()
+        self.cancel_compare_pending()
         for pool in (self._fast_pool, self._pool, self._preload_pool, self._detail_pool):
             pool.clear()
         for pool in (self._fast_pool, self._pool, self._preload_pool, self._detail_pool):
@@ -1940,7 +2273,13 @@ class AsyncImageEngine(QObject):
         cancel_event: threading.Event,
     ) -> None:
         for idx, neighbor_path in enumerate(neighbors):
-            n_key = _make_cache_key(neighbor_path, 0, self._raw_options, raw_stage="half")
+            n_key = _make_cache_key(
+                neighbor_path,
+                0,
+                self._raw_options,
+                raw_stage="half",
+                icc_enabled=self._icc_enabled,
+            )
             if self._cache.contains(n_key):
                 continue
             preload_task = _ImageDecodeRunnable(
@@ -1950,6 +2289,7 @@ class AsyncImageEngine(QObject):
                 cache_key=n_key,
                 is_primary=False,
                 raw_options=self._raw_options,
+                icc_enabled=self._icc_enabled,
                 cache=self._cache,
                 cancel_event=cancel_event,
                 signals=None,
@@ -2002,3 +2342,28 @@ class AsyncImageEngine(QObject):
             return
         if isinstance(path, Path) and not patch_img.isNull():
             self.roi_patch_ready.emit(path, clamped_rect, patch_img)
+
+    def _on_compare_placeholder_ready(self, generation: int, decoded: object) -> None:
+        if generation != self._compare_generation or self._compare_stage >= 2:
+            return
+        if isinstance(decoded, DecodedImage):
+            self._compare_stage = 1
+            self.compare_image_ready.emit(decoded)
+
+    def _on_compare_primary_ready(self, generation: int, decoded: object) -> None:
+        self._active_compare_signals.pop(generation, None)
+        if generation != self._compare_generation or self._compare_stage >= 3:
+            return
+        if isinstance(decoded, DecodedImage):
+            self._compare_stage = 2
+            self.compare_image_ready.emit(decoded)
+
+    def _on_compare_full_raw_ready(self, generation: int, decoded: object) -> None:
+        self._active_compare_full_signals.pop(generation, None)
+        if self._compare_full_inflight_gen == generation:
+            self._compare_full_inflight_gen = -1
+        if generation != self._compare_generation:
+            return
+        if isinstance(decoded, DecodedImage) and decoded.is_valid:
+            self._compare_stage = 3
+            self.compare_image_ready.emit(decoded)

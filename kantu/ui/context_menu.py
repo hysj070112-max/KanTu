@@ -54,7 +54,7 @@ def build_potplayer_context_menu(win: MainWindow) -> QMenu:
 
     # ==================== 1. 打开与目录 ====================
     act_open_file = QAction(
-        _label_with_key("📂 打开图片 / ZIP·CBZ 漫画包...", sm.primary_key_text("file.open")),
+        _label_with_key("📂 打开图片 / 漫画包 (ZIP·7Z·RAR)...", sm.primary_key_text("file.open")),
         menu,
     )
     act_open_file.triggered.connect(win.prompt_open_file)
@@ -292,7 +292,7 @@ def build_potplayer_context_menu(win: MainWindow) -> QMenu:
     act_osd.triggered.connect(win.toggle_info_osd)
     view_sub.addAction(act_osd)
 
-    # 双页漫画模式与阅读方向
+    # 双页漫画模式与 AB 双图同步细节对比
     act_dual = QAction(
         _label_with_key("📖 双页并排漫画模式", sm.primary_key_text("view.dual_page")),
         view_sub,
@@ -301,6 +301,29 @@ def build_potplayer_context_menu(win: MainWindow) -> QMenu:
     act_dual.setChecked(cfg.dual_page_mode)
     act_dual.triggered.connect(win.toggle_dual_page_mode)
     view_sub.addAction(act_dual)
+
+    act_ab = QAction(
+        _label_with_key("⚖ 双图同步缩放 AB 细节对比", sm.primary_key_text("view.ab_compare")),
+        view_sub,
+    )
+    act_ab.setCheckable(True)
+    act_ab.setChecked(win.is_ab_compare_active)
+    act_ab.setEnabled(has_list)
+    act_ab.triggered.connect(win.toggle_ab_compare_mode)
+    view_sub.addAction(act_ab)
+
+    act_ab_pin = QAction(
+        _label_with_key(
+            "📌 取消锁定基准图 A" if win.ab_pinned_path is not None else "📌 锁定当前图为 AB 对比基准图 A",
+            sm.primary_key_text("view.ab_pin_ref"),
+        ),
+        view_sub,
+    )
+    act_ab_pin.setCheckable(True)
+    act_ab_pin.setChecked(win.ab_pinned_path is not None)
+    act_ab_pin.setEnabled(has_file or win.ab_pinned_path is not None)
+    act_ab_pin.triggered.connect(win.toggle_ab_pin_reference)
+    view_sub.addAction(act_ab_pin)
 
     manga_sub = view_sub.addMenu("双页漫画选项")
     act_ltr = QAction(
@@ -400,6 +423,18 @@ def build_potplayer_context_menu(win: MainWindow) -> QMenu:
     act_smooth.setChecked(cfg.smooth_scaling)
     act_smooth.triggered.connect(win.set_smooth_scaling)
     view_sub.addAction(act_smooth)
+
+    act_icc = QAction(
+        _label_with_key(
+            "🎨 ICC 广色域色彩管理（Display P3 / AdobeRGB → sRGB）",
+            sm.primary_key_text("view.icc_toggle"),
+        ),
+        view_sub,
+    )
+    act_icc.setCheckable(True)
+    act_icc.setChecked(cfg.icc_color_management)
+    act_icc.triggered.connect(win.set_icc_color_management)
+    view_sub.addAction(act_icc)
 
     theme_sub = view_sub.addMenu("界面主题")
     act_dark = QAction("深色极简主题（默认）", theme_sub)
@@ -560,6 +595,109 @@ def build_potplayer_context_menu(win: MainWindow) -> QMenu:
     act_raw_thumb.triggered.connect(win.set_raw_thumbnail_use_libraw)
     raw_sub.addAction(act_raw_thumb)
 
+    raw_sub.addSeparator()
+    curr_entry = win.playlist.current_entry
+    act_pair_mode = QAction(
+        _label_with_key("🔗 RAW + JPG 同名成对折叠联动", sm.primary_key_text("pair.toggle_mode")),
+        raw_sub,
+    )
+    act_pair_mode.setCheckable(True)
+    act_pair_mode.setChecked(cfg.pair_raw_jpeg)
+    act_pair_mode.triggered.connect(win.set_pair_raw_jpeg_mode)
+    raw_sub.addAction(act_pair_mode)
+
+    act_pair_swap = QAction(
+        _label_with_key("🔄 原地切换当前成对主图（RAW ↔ JPG）", sm.primary_key_text("pair.swap_member")),
+        raw_sub,
+    )
+    act_pair_swap.setEnabled(bool(curr_entry is not None and curr_entry.is_paired))
+    act_pair_swap.triggered.connect(win.swap_current_raw_jpg_pair)
+    raw_sub.addAction(act_pair_swap)
+
+    pair_pref_sub = raw_sub.addMenu("成对折叠默认优先显示")
+    act_pref_jpg = QAction("优先显示 JPG（切图最快 · 按 G 切 RAW）", pair_pref_sub)
+    act_pref_jpg.setCheckable(True)
+    act_pref_jpg.setChecked(not cfg.pair_prefer_raw)
+    act_pref_jpg.triggered.connect(lambda: win.set_pair_prefer_raw(False))
+    pair_pref_sub.addAction(act_pref_jpg)
+
+    act_pref_raw = QAction("优先显示 RAW（按 G 切机内 JPG）", pair_pref_sub)
+    act_pref_raw.setCheckable(True)
+    act_pref_raw.setChecked(cfg.pair_prefer_raw)
+    act_pref_raw.triggered.connect(lambda: win.set_pair_prefer_raw(True))
+    pair_pref_sub.addAction(act_pref_raw)
+
+    # ==================== 6.6 星级评分与精选过片篮 ====================
+    star_sub = menu.addMenu("⭐ 星级评分与过片篮")
+    curr_star = win.get_current_star_rating()
+    act_pick = QAction(
+        _label_with_key(
+            "★ 取消当前精选星标" if curr_star > 0 else "★ 快速标记精选 (5 星)",
+            sm.primary_key_text("rating.toggle_pick"),
+        ),
+        star_sub,
+    )
+    act_pick.setEnabled(has_file)
+    act_pick.triggered.connect(win.toggle_current_pick_star)
+    star_sub.addAction(act_pick)
+
+    star_sub.addSeparator()
+    for s_val in range(1, 6):
+        s_stars = "★" * s_val + "☆" * (5 - s_val)
+        act_s = QAction(
+            _label_with_key(
+                f"{s_stars}  评为 {s_val} 星",
+                sm.primary_key_text(f"rating.rate_{s_val}"),
+            ),
+            star_sub,
+        )
+        act_s.setCheckable(True)
+        act_s.setChecked(curr_star == s_val)
+        act_s.setEnabled(has_file)
+        act_s.triggered.connect(lambda _c=False, v=s_val: win.set_current_star_rating(v))
+        star_sub.addAction(act_s)
+
+    act_s0 = QAction(
+        _label_with_key("☆☆☆☆☆  清除星级 (0 星)", sm.primary_key_text("rating.clear")),
+        star_sub,
+    )
+    act_s0.setEnabled(has_file and curr_star > 0)
+    act_s0.triggered.connect(lambda: win.set_current_star_rating(0))
+    star_sub.addAction(act_s0)
+
+    star_sub.addSeparator()
+    filter_star_sub = star_sub.addMenu("按星级筛选当前列表")
+    cur_min_r = win.playlist.min_rating_filter
+    for min_r, r_lbl in (
+        (0, "显示全部图片"),
+        (1, "★ 仅显示已标星 (≥1 星)"),
+        (3, "★★★ 仅显示 3 星及以上"),
+        (4, "★★★★ 仅显示 4 星及以上"),
+        (5, "★★★★★ 仅显示 5 星精选"),
+    ):
+        act_fr = QAction(r_lbl, filter_star_sub)
+        act_fr.setCheckable(True)
+        act_fr.setChecked(cur_min_r == min_r)
+        act_fr.triggered.connect(lambda _c=False, mr=min_r: win.set_min_rating_filter(mr))
+        filter_star_sub.addAction(act_fr)
+
+    act_exp_copy = QAction("📤 批量复制已标星图片到文件夹...", star_sub)
+    act_exp_copy.setEnabled(has_list)
+    act_exp_copy.triggered.connect(lambda: win.prompt_batch_export_rated(move=False))
+    star_sub.addAction(act_exp_copy)
+
+    act_exp_move = QAction("📦 批量移动已标星图片到文件夹...", star_sub)
+    act_exp_move.setEnabled(has_list)
+    act_exp_move.triggered.connect(lambda: win.prompt_batch_export_rated(move=True))
+    star_sub.addAction(act_exp_move)
+
+    star_sub.addSeparator()
+    act_sync_xmp = QAction("标星时同步写入 .xmp 侧车（兼容 Lightroom）", star_sub)
+    act_sync_xmp.setCheckable(True)
+    act_sync_xmp.setChecked(cfg.sync_xmp_sidecar)
+    act_sync_xmp.triggered.connect(win.set_sync_xmp_sidecar)
+    star_sub.addAction(act_sync_xmp)
+
     # ==================== 7. 排序与循环策略 ====================
     sort_sub = menu.addMenu("排序与边界行为")
     sort_choices: list[tuple[SortField, str]] = [
@@ -568,6 +706,7 @@ def build_potplayer_context_menu(win: MainWindow) -> QMenu:
         (SortField.CTIME, "按创建时间"),
         (SortField.SIZE, "按文件大小"),
         (SortField.EXT, "按文件类型"),
+        (SortField.RATING, "按星级评分（高星优先）"),
         (SortField.RANDOM, "随机排序"),
     ]
     for sf, sf_label in sort_choices:

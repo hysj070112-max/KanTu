@@ -47,6 +47,8 @@ ASSOC_GROUP_PLUGINS: Final[tuple[str, ...]] = (
     ".arw",
     ".dng",
     ".cbz",
+    ".cb7",
+    ".cbr",
 )
 ALL_ASSOCIABLE_EXTENSIONS: Final[tuple[str, ...]] = (
     *ASSOC_GROUP_COMMON,

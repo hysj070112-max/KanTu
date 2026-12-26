@@ -223,6 +223,10 @@ class OsdOverlay(QWidget):
                     painter.setPen(QColor("#d4d4d8"))
                 elif line.startswith("🎞"):
                     painter.setPen(QColor("#7dd3fc"))
+                elif line.startswith("🎨"):
+                    painter.setPen(QColor("#c4b5fd"))
+                elif line.startswith("🔗") or line.startswith("⭐"):
+                    painter.setPen(QColor("#fcd34d"))
                 elif line.startswith("🎬") or line.startswith("📑"):
                     painter.setPen(QColor("#93c5fd"))
                 else:

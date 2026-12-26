@@ -64,6 +64,7 @@ from kantu.app.shortcuts import ShortcutManager
 from kantu.app.single_instance import SingleInstanceServer
 from kantu.core.archive import (
     ARCHIVE_EXTENSIONS,
+    describe_archive_backends,
     display_name_for_path,
     is_archive_file,
     is_archive_member_path,
@@ -76,6 +77,7 @@ from kantu.core.file_ops import (
     open_with_default_external_app,
     open_with_system_app_picker,
     rename_image_file,
+    rename_paired_files,
     reveal_in_explorer,
 )
 from kantu.core.folder_watcher import FolderWatcher
@@ -95,6 +97,7 @@ from kantu.core.playlist import (
     Playlist,
     normalize_path_key,
 )
+from kantu.core.ratings import RatingStore, format_stars_text
 from kantu.core.thumbnail import AsyncThumbnailProvider
 from kantu.ui.context_menu import build_potplayer_context_menu
 from kantu.ui.control_bar import ControlBar
@@ -182,6 +185,7 @@ class MainWindow(QMainWindow):
         self,
         config_manager: ConfigManager,
         ipc_server_name: str | None = None,
+        ratings_path: Path | None = None,
     ) -> None:
         super().__init__()
         self._config_mgr = config_manager
@@ -197,7 +201,15 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         # 核心异步业务组件
+        self._rating_store = RatingStore(
+            store_path=ratings_path or config_manager.path.with_name("ratings.json")
+        )
         self._playlist = Playlist()
+        self._playlist.set_rating_getter(self._rating_store.get_rating)
+        self._playlist.set_pair_mode(
+            enabled=self._config.pair_raw_jpeg,
+            prefer_raw=self._config.pair_prefer_raw,
+        )
         self._playlist.set_sorting(
             field=self._config.sort_field,
             ascending=self._config.sort_ascending,
@@ -216,6 +228,7 @@ class MainWindow(QMainWindow):
         self._image_engine = AsyncImageEngine(
             cache_limit_mb=self._config.cache_limit_mb,
             raw_options=initial_raw_opts,
+            icc_enabled=self._config.icc_color_management,
             parent=self,
         )
 
@@ -236,10 +249,12 @@ class MainWindow(QMainWindow):
         # 运行期视图与导航状态
         self._current_decoded: DecodedImage | None = None
         self._secondary_decoded: DecodedImage | None = None
+        self._compare_decoded: DecodedImage | None = None
         self._current_metadata: ImageMetadata | None = None
         self._view_load_seq: int = 0
         self._rendered_load_seq: int = -1
         self._preserve_view_on_reload_once: bool = False
+        self._preserve_view_cross_path_once: bool = False
         self._preserve_orientation_once: bool = False
         self._suppress_zoom_osd: bool = False
         self._is_scanning_folder: bool = False
@@ -249,6 +264,13 @@ class MainWindow(QMainWindow):
         self._was_maximized_before_fs: bool = False
         self._is_mini_mode: bool = False
         self._hovering_control_bar: bool = False
+
+        # AB 双图同步细节对比状态
+        self._ab_compare_active: bool = False
+        self._ab_pinned_path: Path | None = None
+        self._primary_target_path: Path | None = None
+        self._compare_target_path: Path | None = None
+        self._syncing_ab_viewports: bool = False
 
         # 幻灯片状态
         self._slideshow_timer = QTimer(self)
@@ -285,13 +307,17 @@ class MainWindow(QMainWindow):
         )
         self._folder_tree.setMinimumWidth(160)
 
-        # 2. 中央画布容器
+        # 2. 中央画布容器（内置水平分割条，平时仅显主画布，开启 AB 对比时左右双独立视口同步缩放/平移）
         self._canvas_container = _CanvasContainer(self._h_splitter)
         self._canvas_container.setObjectName("CanvasContainer")
         self._canvas_container.setMinimumWidth(280)
         canvas_layout = QVBoxLayout(self._canvas_container)
         canvas_layout.setContentsMargins(0, 0, 0, 0)
         canvas_layout.setSpacing(0)
+
+        self._view_splitter = QSplitter(Qt.Orientation.Horizontal, self._canvas_container)
+        self._view_splitter.setChildrenCollapsible(False)
+        self._view_splitter.setHandleWidth(2)
 
         self._image_view = ImageView(
             translator=self._tr,
@@ -302,9 +328,27 @@ class MainWindow(QMainWindow):
             smooth_scaling=self._config.smooth_scaling,
             show_pixel_hud=self._config.show_pixel_hud,
             loupe_zoom=self._config.loupe_zoom,
-            parent=self._canvas_container,
+            show_welcome=True,
+            parent=self._view_splitter,
         )
-        canvas_layout.addWidget(self._image_view)
+        self._compare_view = ImageView(
+            translator=self._tr,
+            zoom_mode=self._config.zoom_mode,
+            wheel_action=self._config.wheel_action,
+            transparent_bg=self._config.transparent_bg,
+            background_color=self._config.background_color,
+            smooth_scaling=self._config.smooth_scaling,
+            show_pixel_hud=self._config.show_pixel_hud,
+            loupe_zoom=self._config.loupe_zoom,
+            show_welcome=False,
+            parent=self._view_splitter,
+        )
+        self._compare_view.setVisible(False)
+        self._view_splitter.addWidget(self._image_view)
+        self._view_splitter.addWidget(self._compare_view)
+        self._view_splitter.setStretchFactor(0, 1)
+        self._view_splitter.setStretchFactor(1, 1)
+        canvas_layout.addWidget(self._view_splitter)
 
         self._osd = OsdOverlay(
             info_visible=self._config.show_info_osd,
@@ -334,6 +378,7 @@ class MainWindow(QMainWindow):
             show_close_button=False,
         )
         self._playlist_panel.set_recent_paths(self._config.recent_paths)
+        self._playlist_panel.set_rating_getter(self._rating_store.get_entry_rating)
 
         self._info_panel = InfoPanel(translator=self._tr)
 
@@ -359,6 +404,7 @@ class MainWindow(QMainWindow):
             is_dark=is_dark,
             parent=self._v_splitter,
         )
+        self._thumbnail_strip.set_rating_getter(self._rating_store.get_entry_rating)
 
         self._v_splitter.addWidget(self._h_splitter)
         self._v_splitter.addWidget(self._thumbnail_strip)
@@ -408,6 +454,22 @@ class MainWindow(QMainWindow):
     @property
     def image_view(self) -> ImageView:
         return self._image_view
+
+    @property
+    def compare_view(self) -> ImageView:
+        return self._compare_view
+
+    @property
+    def rating_store(self) -> RatingStore:
+        return self._rating_store
+
+    @property
+    def is_ab_compare_active(self) -> bool:
+        return self._ab_compare_active
+
+    @property
+    def ab_pinned_path(self) -> Path | None:
+        return self._ab_pinned_path
 
     @property
     def image_engine(self) -> AsyncImageEngine:
@@ -486,6 +548,8 @@ class MainWindow(QMainWindow):
 
     def toggle_dual_page_mode(self) -> None:
         """切换双页并排漫画模式（快捷键 D）。"""
+        if self._ab_compare_active and not self._config.dual_page_mode:
+            self.set_ab_compare_mode(False, silent=True)
         self._config.dual_page_mode = not self._config.dual_page_mode
         self._control_bar.set_dual_page_checked(self._config.dual_page_mode)
         dir_str = "右→左·日漫" if self._config.manga_right_to_left else "左→右"
@@ -563,6 +627,430 @@ class MainWindow(QMainWindow):
             self._osd.show_toast(
                 f"🎨 已复制颜色 {sample.hex_rgb}  XY({sample.orig_x},{sample.orig_y})"
             )
+
+    # -------------------- AB 双图同步缩放细节对比、RAW+JPG 成对、星级过片篮与 ICC 管理 --------------------
+
+    def toggle_ab_compare_mode(self) -> None:
+        """开关双视口同步缩放/平移 AB 细节对比模式（快捷键 B）。"""
+        self.set_ab_compare_mode(not self._ab_compare_active)
+
+    def set_ab_compare_mode(self, enabled: bool, silent: bool = False) -> None:
+        """设置 AB 细节对比模式开关。"""
+        if enabled and self._playlist.total_count <= 0:
+            if not silent:
+                self._osd.show_toast("⚖ 请先打开图片再开启 AB 细节对比")
+            self._control_bar.set_ab_compare_checked(False)
+            return
+
+        if enabled == self._ab_compare_active:
+            return
+
+        self._ab_compare_active = enabled
+        self._control_bar.set_ab_compare_checked(enabled)
+
+        if enabled:
+            if self._config.dual_page_mode:
+                self._config.dual_page_mode = False
+                self._control_bar.set_dual_page_checked(False)
+            self._compare_view.setVisible(True)
+            half_w = max(160, self._canvas_container.width() // 2)
+            self._view_splitter.setSizes([half_w, half_w])
+            self._load_playlist_current()
+            if not silent:
+                self._osd.show_toast(
+                    "⚖ AB 细节对比已开启（滚轮缩放 / 拖拽同步，Shift+B 锁定基准图 A）"
+                )
+        else:
+            self._image_engine.cancel_compare_pending()
+            self._ab_pinned_path = None
+            self._compare_target_path = None
+            self._compare_decoded = None
+            self._image_view.set_corner_badge("")
+            self._compare_view.set_corner_badge("")
+            self._compare_view.clear_image()
+            self._compare_view.setVisible(False)
+            if self._playlist.current_path is not None:
+                self._load_playlist_current()
+            if not silent:
+                self._osd.show_toast("⚖ AB 细节对比已关闭")
+        self._update_title_bar()
+
+    def toggle_ab_pin_reference(self) -> None:
+        """锁定或解锁当前图片作为 AB 对比左侧基准图 A（快捷键 Shift+B）。"""
+        if self._ab_pinned_path is not None:
+            self._ab_pinned_path = None
+            self._osd.show_toast("📌 已取消锁定 AB 对比基准图 A")
+            if self._ab_compare_active and self._playlist.current_path is not None:
+                self._load_playlist_current()
+            return
+
+        curr = self._playlist.current_path
+        if curr is None:
+            return
+        self._ab_pinned_path = curr
+        if not self._ab_compare_active:
+            self.set_ab_compare_mode(True, silent=True)
+        else:
+            self._load_playlist_current()
+        self._osd.show_toast(
+            f"📌 已锁定基准图 A: {display_name_for_path(curr)}（切图将仅切换右侧图 B）"
+        )
+
+    def _resolve_ab_paths(self) -> tuple[Path | None, Path | None]:
+        """计算 AB 细节对比模式下的左右视口目标路径 `(left_A, right_B)`。"""
+        curr_entry = self._playlist.current_entry
+        if curr_entry is None:
+            return (None, None)
+
+        # 1. 若用户锁定了基准图 A：左侧恒定显示基准图 A，右侧显示当前选中图（若当前就是基准图则自动取下一张或伴侣图）
+        if self._ab_pinned_path is not None and (
+            is_archive_member_path(self._ab_pinned_path) or self._ab_pinned_path.is_file()
+        ):
+            left_p = self._ab_pinned_path
+            if normalize_path_key(curr_entry.path) != normalize_path_key(left_p):
+                return (left_p, curr_entry.path)
+            if curr_entry.companion_path is not None:
+                return (left_p, curr_entry.companion_path)
+            entries = self._playlist.entries
+            cidx = self._playlist.current_index
+            if cidx + 1 < len(entries):
+                return (left_p, entries[cidx + 1].path)
+            if cidx - 1 >= 0:
+                return (left_p, entries[cidx - 1].path)
+            return (left_p, left_p)
+
+        # 2. 若当前条目为 RAW+JPG 同名成对条目：自动左侧放当前主图，右侧放配对伴侣图！
+        if curr_entry.companion_path is not None:
+            return (curr_entry.path, curr_entry.companion_path)
+
+        # 3. 常规连拍序列：左侧当前图，右侧相邻下一张（末尾时取前一张）
+        entries = self._playlist.entries
+        cidx = self._playlist.current_index
+        if cidx + 1 < len(entries):
+            return (curr_entry.path, entries[cidx + 1].path)
+        if cidx - 1 >= 0:
+            return (curr_entry.path, entries[cidx - 1].path)
+        return (curr_entry.path, curr_entry.path)
+
+    def _update_ab_corner_badges(self, left_path: Path | None, right_path: Path | None) -> None:
+        if not self._ab_compare_active:
+            self._image_view.set_corner_badge("")
+            self._compare_view.set_corner_badge("")
+            return
+        if left_path is not None:
+            pin_prefix = "A 📌基准 · " if self._ab_pinned_path is not None else "A · "
+            self._image_view.set_corner_badge(
+                f"{pin_prefix}{display_name_for_path(left_path)}",
+                "#38bdf8",
+            )
+        if right_path is not None:
+            self._compare_view.set_corner_badge(
+                f"B · {display_name_for_path(right_path)}",
+                "#fbbf24",
+            )
+
+    def _sync_ab_viewport(self, source: ImageView, target: ImageView) -> None:
+        """将 AB 对比中一侧视口的缩放倍率与归一化平移坐标实时同步到另一侧视口。"""
+        if not self._ab_compare_active or self._syncing_ab_viewports:
+            return
+        if not target.isVisible() or not target.has_image:
+            return
+        state = source.get_normalized_viewport_state()
+        if state is None:
+            return
+        self._syncing_ab_viewports = True
+        try:
+            target.apply_synced_viewport_state(*state)
+        finally:
+            self._syncing_ab_viewports = False
+
+    def _on_compare_full_raw_requested(self, path: Path) -> None:
+        if (
+            self._ab_compare_active
+            and self._compare_target_path is not None
+            and normalize_path_key(self._compare_target_path) == normalize_path_key(path)
+        ):
+            self._image_engine.request_compare_full_raw(path)
+
+    def _on_compare_image_decoded(self, decoded_obj: object) -> None:
+        if not self._ab_compare_active or not isinstance(decoded_obj, DecodedImage):
+            return
+        if (
+            self._compare_target_path is not None
+            and normalize_path_key(decoded_obj.path) != normalize_path_key(self._compare_target_path)
+        ):
+            return
+
+        is_upgrade = (
+            self._compare_decoded is not None
+            and normalize_path_key(self._compare_decoded.path) == normalize_path_key(decoded_obj.path)
+        )
+        self._compare_decoded = decoded_obj
+        self._syncing_ab_viewports = True
+        try:
+            if is_upgrade:
+                self._compare_view.upgrade_decoded_image_in_place(decoded_obj)
+            else:
+                self._compare_view.display_decoded_image(decoded_obj, preserve_orientation=False)
+        finally:
+            self._syncing_ab_viewports = False
+
+        # B 图解码完成后立即对齐左侧 A 图当前的缩放倍数与平移坐标
+        self._sync_ab_viewport(self._image_view, self._compare_view)
+        self._update_ab_corner_badges(self._primary_target_path, self._compare_target_path)
+
+    def toggle_pair_raw_jpeg_mode(self) -> None:
+        """快捷键 Alt+G 开关 RAW+JPG 同名成对折叠联动模式。"""
+        self.set_pair_raw_jpeg_mode(not self._config.pair_raw_jpeg)
+
+    def set_pair_raw_jpeg_mode(self, enabled: bool) -> None:
+        """开启或关闭 RAW+JPG 同名成对折叠联动，并立即刷新列表与缩略图角标。"""
+        if self._config.pair_raw_jpeg == enabled:
+            return
+        self._config.pair_raw_jpeg = enabled
+        self._config_mgr.save()
+        self._playlist.set_pair_mode(enabled=enabled, prefer_raw=self._config.pair_prefer_raw)
+        self._sync_all_list_views()
+        if self._playlist.current_path is not None:
+            self._preserve_view_on_reload_once = True
+            self._preserve_view_cross_path_once = True
+            self._preserve_orientation_once = True
+            self._load_playlist_current()
+        pair_cnt = sum(1 for e in self._playlist.entries if e.is_paired)
+        if enabled:
+            self._osd.show_toast(
+                f"🔗 RAW+JPG 成对联动: 开启（折叠 {pair_cnt} 组，按 G 原地切换 RAW ↔ JPG）"
+            )
+        else:
+            self._osd.show_toast("🔗 RAW+JPG 成对联动: 关闭（已展开全部文件）")
+
+    def set_pair_prefer_raw(self, prefer_raw: bool) -> None:
+        """设置成对折叠默认优先显示 JPG（快）或 RAW。"""
+        self._config.pair_prefer_raw = prefer_raw
+        self._config_mgr.save()
+        if self._config.pair_raw_jpeg:
+            self._playlist.set_pair_mode(enabled=True, prefer_raw=prefer_raw)
+            self._sync_all_list_views()
+            if self._playlist.current_path is not None:
+                self._preserve_view_on_reload_once = True
+                self._preserve_view_cross_path_once = True
+                self._load_playlist_current()
+        self._osd.show_toast(
+            "成对默认主图: 优先 RAW" if prefer_raw else "成对默认主图: 优先 JPG（最快）"
+        )
+
+    def swap_current_raw_jpg_pair(self) -> None:
+        """快捷键 G：在 RAW+JPG 成对模式下原地无闪烁切换 RAW ↔ JPG，完整保留当前缩放与平移焦点。"""
+        entry = self._playlist.current_entry
+        if entry is None:
+            return
+        if not entry.is_paired:
+            if not self._config.pair_raw_jpeg:
+                self._osd.show_toast("请先按 Alt+G 开启 RAW+JPG 同名成对模式")
+            else:
+                self._osd.show_toast("当前图片没有同名配对的 RAW / JPG 文件")
+            return
+
+        new_path = self._playlist.swap_current_pair_member()
+        if new_path is None:
+            return
+        self._sync_all_list_views()
+        self._preserve_view_on_reload_once = True
+        self._preserve_view_cross_path_once = True
+        self._preserve_orientation_once = True
+        self._load_playlist_current()
+        kind_tag = "RAW" if is_raw_path(new_path) else "JPG"
+        self._osd.show_toast(f"🔄 已切换至成对 {kind_tag}: {new_path.name}")
+
+    def toggle_icc_color_management(self) -> None:
+        """快捷键 Alt+I 开关 ICC 广色域色彩管理。"""
+        self.set_icc_color_management(not self._config.icc_color_management)
+
+    def set_icc_color_management(self, enabled: bool) -> None:
+        """即时开关 ICC 广色域色彩管理（Display P3 / AdobeRGB / CMYK → sRGB），当前画面无闪烁刷新对比。"""
+        if self._config.icc_color_management == enabled:
+            return
+        self._config.icc_color_management = enabled
+        self._config_mgr.save()
+        self._image_engine.set_icc_enabled(enabled)
+        if self._playlist.current_path is not None:
+            self._preserve_view_on_reload_once = True
+            self._preserve_orientation_once = True
+            self._load_playlist_current()
+        self._osd.show_toast(
+            "🎨 ICC 广色域色彩管理: 开启 (Display P3 / AdobeRGB → sRGB)"
+            if enabled
+            else "🎨 ICC 广色域色彩管理: 关闭（原始 RGB）"
+        )
+
+    def get_current_star_rating(self) -> int:
+        entry = self._playlist.current_entry
+        if entry is None:
+            return 0
+        return self._rating_store.get_entry_rating(entry)
+
+    def toggle_current_pick_star(self) -> None:
+        """快捷键 M 或控制栏 ☆ 按钮：一键标记/取消精选（5 星 ↔ 0 星），同步作用于 RAW+JPG 一对。"""
+        entry = self._playlist.current_entry
+        if entry is None:
+            return
+        new_val = self._rating_store.toggle_pick(
+            entry.all_linked_paths(),
+            pick_stars=5,
+            sync_xmp=self._config.sync_xmp_sidecar,
+        )
+        self._after_rating_changed(new_val)
+
+    def set_current_star_rating(self, stars: int) -> None:
+        """为当前图片（含配对 RAW/JPG）设置 0~5 星级（绝不修改原图二进制）。"""
+        entry = self._playlist.current_entry
+        if entry is None:
+            return
+        new_val = self._rating_store.set_rating(
+            entry.all_linked_paths(),
+            stars,
+            sync_xmp=self._config.sync_xmp_sidecar,
+            auto_save=True,
+        )
+        self._after_rating_changed(new_val)
+
+    def _after_rating_changed(self, new_stars: int) -> None:
+        self._control_bar.set_star_rating(new_stars)
+        if (
+            self._playlist.min_rating_filter > 0
+            or self._playlist.sort_field == SortField.RATING
+        ):
+            prev_p = self._playlist.current_path
+            next_p = self._playlist.refresh_view_preserving_current()
+            self._sync_all_list_views()
+            if next_p is not None and (
+                prev_p is None or normalize_path_key(next_p) != normalize_path_key(prev_p)
+            ):
+                self._load_playlist_current()
+        else:
+            self._playlist_panel.refresh_badges()
+            self._thumbnail_strip.refresh_badges()
+
+        self._update_title_bar()
+        self._refresh_info_osd_text()
+        if self._current_decoded is not None:
+            self._exif_extractor.request_metadata(
+                path=self._current_decoded.path,
+                width=self._current_decoded.original_width,
+                height=self._current_decoded.original_height,
+                format_name=self._current_decoded.format_name,
+                color_mode=self._current_decoded.color_mode,
+                decode_source=self._current_decoded.raw_source_label,
+                icc_profile=self._current_decoded.icc_profile_name,
+                rating=new_stars,
+            )
+
+        if new_stars > 0:
+            xmp_tip = " · 已同步 XMP" if self._config.sync_xmp_sidecar else ""
+            self._osd.show_toast(
+                f"⭐ 评分: {format_stars_text(new_stars, show_empty=True)} ({new_stars} 星{xmp_tip})"
+            )
+        else:
+            self._osd.show_toast("☆ 已清除星级评分")
+
+    def set_min_rating_filter(self, min_rating: int) -> None:
+        """按最低星级筛选当前过片篮列表。"""
+        prev_p = self._playlist.current_path
+        next_p = self._playlist.set_min_rating_filter(min_rating)
+        self._playlist_panel.set_min_rating_display(min_rating)
+        self._sync_all_list_views()
+        if next_p is not None and (
+            prev_p is None or normalize_path_key(next_p) != normalize_path_key(prev_p)
+        ):
+            self._load_playlist_current()
+        else:
+            self._update_title_bar()
+            self._refresh_info_osd_text()
+        if min_rating <= 0:
+            self._osd.show_toast("⭐ 星级筛选: 显示全部图片")
+        else:
+            self._osd.show_toast(
+                f"⭐ 星级筛选: 仅显示 ≥{min_rating} 星（共 {self._playlist.total_count} 张）"
+            )
+
+    def set_sync_xmp_sidecar(self, enabled: bool) -> None:
+        """开关标准 `.xmp` 侧车同步（兼容 Adobe Lightroom / Bridge）。"""
+        self._config.sync_xmp_sidecar = enabled
+        self._config_mgr.save()
+        if enabled and self._playlist.entries:
+            imported = self._rating_store.import_xmp_ratings_for_entries(self._playlist.entries)
+            if imported > 0:
+                self._playlist_panel.refresh_badges()
+                self._thumbnail_strip.refresh_badges()
+                self._control_bar.set_star_rating(self.get_current_star_rating())
+        self._osd.show_toast(
+            "📄 XMP 侧车同步: 开启（标星同步读写 .xmp）"
+            if enabled
+            else "📄 XMP 侧车同步: 关闭（仅保存在本地索引）"
+        )
+
+    def prompt_batch_export_rated(self, move: bool = False) -> None:
+        """将当前目录所有已标星图片（含成对 RAW+JPG）后台批量复制或移动到目标文件夹。"""
+        min_r = max(1, self._playlist.min_rating_filter)
+        paths = self._rating_store.collect_rated_paths(
+            self._playlist.entries,
+            min_rating=min_r,
+            include_companions=True,
+        )
+        if not paths:
+            self._osd.show_toast(f"当前列表中没有 ≥{min_r} 星的本地图片可供导出")
+            return
+
+        action_word = "移动" if move else "复制"
+        start_dir = (
+            self._config.recent_target_dirs[0]
+            if self._config.recent_target_dirs
+            else self._get_initial_dialog_dir()
+        )
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            f"批量{action_word} {len(paths)} 个已标星文件（≥{min_r}★）到文件夹",
+            start_dir,
+        )
+        if not chosen:
+            return
+        dest_dir = Path(chosen)
+        self._config.add_recent_target_dir(dest_dir)
+        self._config_mgr.save()
+        self._file_ops.submit_batch_transfer(paths, dest_dir, move=move)
+
+    def clear_current_list_ratings(self) -> None:
+        """清除当前可见列表内全部图片的星级标记。"""
+        rated_cnt = sum(
+            1 for e in self._playlist.entries if self._rating_store.get_entry_rating(e) > 0
+        )
+        if rated_cnt <= 0:
+            self._osd.show_toast("当前列表中没有已标星图片")
+            return
+        ans = QMessageBox.question(
+            self,
+            "清除星级标记",
+            f"确定要清除当前列表中 {rated_cnt} 张图片的星级标记吗？\n（仅清除星级记录，绝不删除任何图片文件）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        cleared = self._rating_store.clear_for_entries(
+            self._playlist.entries,
+            sync_xmp=self._config.sync_xmp_sidecar,
+        )
+        self._control_bar.set_star_rating(self.get_current_star_rating())
+        if self._playlist.min_rating_filter > 0:
+            self._playlist.set_min_rating_filter(0)
+            self._playlist_panel.set_min_rating_display(0)
+            self._sync_all_list_views()
+        else:
+            self._playlist_panel.refresh_badges()
+            self._thumbnail_strip.refresh_badges()
+        self._update_title_bar()
+        self._refresh_info_osd_text()
+        self._osd.show_toast(f"🧹 已清除 {cleared} 张图片的星级标记")
 
     # -------------------- 相机 RAW 显示模式与参数即时切换 --------------------
 
@@ -692,6 +1180,8 @@ class MainWindow(QMainWindow):
 
         self._image_view.set_background_color(self._config.background_color)
         self._image_view.set_transparent_bg_mode(self._config.transparent_bg)
+        self._compare_view.set_background_color(self._config.background_color)
+        self._compare_view.set_transparent_bg_mode(self._config.transparent_bg)
         self._control_bar.set_checkerboard_checked(
             self._config.transparent_bg == TransparentBgMode.CHECKERBOARD
         )
@@ -699,14 +1189,31 @@ class MainWindow(QMainWindow):
         self._image_view.set_loupe_zoom(self._config.loupe_zoom)
         self._image_view.set_wheel_action(self._config.wheel_action)
         self._image_view.set_zoom_mode(self._config.zoom_mode)
+        self._compare_view.set_smooth_scaling(self._config.smooth_scaling)
+        self._compare_view.set_loupe_zoom(self._config.loupe_zoom)
+        self._compare_view.set_wheel_action(self._config.wheel_action)
+        self._compare_view.set_zoom_mode(self._config.zoom_mode)
         self.set_control_bar_autohide(self._config.control_bar_autohide)
 
         prev_raw_opts = self._image_engine.raw_options
         new_raw_opts = self._current_raw_options()
         raw_opts_changed = new_raw_opts != prev_raw_opts
+        icc_changed = self._image_engine.icc_enabled != self._config.icc_color_management
+        pair_changed = (
+            self._playlist.pair_raw_jpeg_enabled != self._config.pair_raw_jpeg
+            or self._playlist.pair_prefer_raw != self._config.pair_prefer_raw
+        )
 
         self._image_engine.set_cache_limit_mb(self._config.cache_limit_mb)
         self._image_engine.set_raw_options(new_raw_opts)
+        self._image_engine.set_icc_enabled(self._config.icc_color_management)
+
+        if pair_changed:
+            self._playlist.set_pair_mode(
+                enabled=self._config.pair_raw_jpeg,
+                prefer_raw=self._config.pair_prefer_raw,
+            )
+            self._sync_all_list_views()
 
         new_thumb_dir = (
             Path(self._config.thumbnail_cache_dir).expanduser()
@@ -724,13 +1231,18 @@ class MainWindow(QMainWindow):
         )
         self._thumbnail_strip.refresh_thumbnails()
 
-        if raw_opts_changed and self._playlist.current_path is not None:
+        if self._playlist.current_path is not None:
             curr = self._playlist.current_path
-            if is_raw_path(curr) or (
-                self._secondary_decoded is not None
-                and is_raw_path(self._secondary_decoded.path)
-            ):
+            need_reload_raw = raw_opts_changed and (
+                is_raw_path(curr)
+                or (
+                    self._secondary_decoded is not None
+                    and is_raw_path(self._secondary_decoded.path)
+                )
+            )
+            if need_reload_raw or icc_changed or pair_changed:
                 self._preserve_view_on_reload_once = True
+                self._preserve_view_cross_path_once = pair_changed
                 self._preserve_orientation_once = True
                 self._load_playlist_current()
 
@@ -744,22 +1256,35 @@ class MainWindow(QMainWindow):
 
     def _warn_if_readonly_archive_member(self, curr: Path | None) -> bool:
         if curr is not None and is_archive_member_path(curr):
-            self._osd.show_toast("📦 ZIP/CBZ 压缩包内图片为只读模式")
+            self._osd.show_toast("📦 压缩包内图片为只读模式")
             return True
         return False
 
     def delete_current_to_trash(self) -> None:
-        curr = self._playlist.current_path
+        entry = self._playlist.current_entry
+        curr = entry.path if entry is not None else None
         if self._warn_if_readonly_archive_member(curr):
             return
-        if curr is None or not curr.is_file():
+        if entry is None or curr is None or not curr.is_file():
             return
+
+        comp = (
+            entry.companion_path
+            if (self._config.pair_raw_jpeg and entry.companion_path and entry.companion_path.is_file())
+            else None
+        )
 
         if self._config.confirm_delete:
             box = QMessageBox(self)
             box.setWindowTitle("删除到回收站")
             box.setIcon(QMessageBox.Icon.Question)
-            box.setText(f"确定要将以下图片移入回收站吗？\n\n{curr.name}")
+            if comp is not None:
+                box.setText(
+                    f"确定要将以下成对图片（RAW + JPG 共 2 个文件）一起移入回收站吗？\n\n"
+                    f"• {curr.name}\n• {comp.name}"
+                )
+            else:
+                box.setText(f"确定要将以下图片移入回收站吗？\n\n{curr.name}")
             chk_no_ask = QCheckBox("今后删除不再弹出确认提示", box)
             box.setCheckBox(chk_no_ask)
             box.setStandardButtons(
@@ -773,19 +1298,28 @@ class MainWindow(QMainWindow):
                 self._config_mgr.save()
 
         self._image_engine.cancel_pending()
-        self._file_ops.submit_trash(curr)
+        self._file_ops.submit_trash(curr, companion_path=comp)
 
     def rename_current_file(self, new_name_override: str | None = None) -> bool:
-        curr = self._playlist.current_path
+        entry = self._playlist.current_entry
+        curr = entry.path if entry is not None else None
         if self._warn_if_readonly_archive_member(curr):
             return False
-        if curr is None or not curr.is_file():
+        if entry is None or curr is None or not curr.is_file():
             return False
+
+        comp = (
+            entry.companion_path
+            if (self._config.pair_raw_jpeg and entry.companion_path and entry.companion_path.is_file())
+            else None
+        )
 
         if new_name_override is not None:
             requested_name = new_name_override
         else:
             dlg = _StemPreselectRenameDialog(curr.name, self)
+            if comp is not None:
+                dlg.setWindowTitle(f"成对重命名 (同步更新 {comp.suffix})")
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return False
             requested_name = dlg.entered_name
@@ -795,13 +1329,21 @@ class MainWindow(QMainWindow):
 
         self._image_engine.cancel_pending()
         try:
-            new_path = rename_image_file(curr, requested_name)
+            new_path, new_comp = rename_paired_files(curr, comp, requested_name)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "重命名失败", str(exc))
             return False
 
         self._image_engine.invalidate_path(curr)
-        self._playlist.rename_path(curr, new_path)
+        rename_pairs: list[tuple[Path, Path]] = [(curr, new_path)]
+        self._rating_store.rename_path(curr, new_path, auto_save=False)
+        if comp is not None and new_comp is not None:
+            self._image_engine.invalidate_path(comp)
+            rename_pairs.append((comp, new_comp))
+            self._rating_store.rename_path(comp, new_comp, auto_save=False)
+        self._rating_store.save()
+
+        self._playlist.rename_paths(rename_pairs, anchor_path=new_path)
         self._record_recent(new_path)
 
         if self._current_decoded is not None and normalize_path_key(
@@ -816,8 +1358,13 @@ class MainWindow(QMainWindow):
             path=new_path,
             width=self._current_decoded.original_width if self._current_decoded else 0,
             height=self._current_decoded.original_height if self._current_decoded else 0,
+            icc_profile=self._current_decoded.icc_profile_name if self._current_decoded else "",
+            rating=self.get_current_star_rating(),
         )
-        self._osd.show_toast(f"✏ 已重命名为: {new_path.name}")
+        if new_comp is not None:
+            self._osd.show_toast(f"✏ 已成对重命名: {new_path.name} + {new_comp.name}")
+        else:
+            self._osd.show_toast(f"✏ 已重命名为: {new_path.name}")
         return True
 
     def prompt_copy_current_to(self) -> None:
@@ -856,11 +1403,17 @@ class MainWindow(QMainWindow):
         move: bool = False,
         slot_tag: str = "",
     ) -> None:
-        curr = self._playlist.current_path
+        entry = self._playlist.current_entry
+        curr = entry.path if entry is not None else None
         if self._warn_if_readonly_archive_member(curr):
             return
-        if curr is None or not curr.is_file():
+        if entry is None or curr is None or not curr.is_file():
             return
+        comp = (
+            entry.companion_path
+            if (self._config.pair_raw_jpeg and entry.companion_path and entry.companion_path.is_file())
+            else None
+        )
         if move:
             self._image_engine.cancel_pending()
         self._config.add_recent_target_dir(dest_dir)
@@ -870,6 +1423,7 @@ class MainWindow(QMainWindow):
             dest_dir=dest_dir,
             move=move,
             slot_tag=slot_tag,
+            companion_path=comp,
         )
 
     def trigger_quick_sort_slot(self, slot_idx: int) -> None:
@@ -996,15 +1550,71 @@ class MainWindow(QMainWindow):
         dest_path = result_obj if isinstance(result_obj, Path) else None
 
         if op_type == "trash":
-            self._remove_file_from_active_view(src_path)
-            self._osd.show_toast(f"🗑 已移入回收站: {src_path.name}")
+            deleted_paths = (
+                [p for p in result_obj if isinstance(p, Path)]
+                if isinstance(result_obj, list)
+                else [src_path]
+            )
+            self._remove_files_from_active_view(deleted_paths)
+            if len(deleted_paths) > 1:
+                self._osd.show_toast(
+                    f"🗑 已成对移入回收站: {deleted_paths[0].name} + {deleted_paths[1].name}"
+                )
+            else:
+                self._osd.show_toast(f"🗑 已移入回收站: {src_path.name}")
+            return
+
+        if op_type in ("batch_copy", "batch_move"):
+            pairs = result_obj if isinstance(result_obj, list) else []
+            count = len(pairs)
+            folder_name = (
+                pairs[0][1].parent.name
+                if count > 0 and isinstance(pairs[0], tuple) and isinstance(pairs[0][1], Path)
+                else ""
+            )
+            if op_type == "batch_move" and pairs:
+                moved_srcs: list[Path] = []
+                for item in pairs:
+                    if isinstance(item, tuple) and len(item) == 2:
+                        s_p, d_p = item
+                        if isinstance(s_p, Path) and isinstance(d_p, Path):
+                            if normalize_path_key(s_p) != normalize_path_key(d_p):
+                                self._rating_store.rename_path(s_p, d_p, auto_save=False)
+                                moved_srcs.append(s_p)
+                self._rating_store.save()
+                if moved_srcs:
+                    self._remove_files_from_active_view(moved_srcs)
+                self._osd.show_toast(f"📦 已批量移动 {count} 个已标星文件到: {folder_name}")
+            else:
+                self._osd.show_toast(f"📤 已批量复制 {count} 个已标星文件到: {folder_name}")
             return
 
         if op_type.startswith("move"):
             tag = op_type.partition(":")[2]
             prefix = f"[{tag}] " if tag else ""
+            if isinstance(result_obj, list):
+                moved_srcs = []
+                target_folder_name = ""
+                for item in result_obj:
+                    if isinstance(item, tuple) and len(item) == 2:
+                        s_p, d_p = item
+                        if isinstance(s_p, Path) and isinstance(d_p, Path):
+                            target_folder_name = d_p.parent.name
+                            if normalize_path_key(s_p) != normalize_path_key(d_p):
+                                self._rating_store.rename_path(s_p, d_p, auto_save=False)
+                                moved_srcs.append(s_p)
+                self._rating_store.save()
+                if moved_srcs:
+                    self._remove_files_from_active_view(moved_srcs)
+                self._osd.show_toast(
+                    f"📦 {prefix}已成对移动 ({len(result_obj)} 个文件) 到: {target_folder_name}"
+                )
+                return
+
             if dest_path is None or normalize_path_key(dest_path) != normalize_path_key(src_path):
-                self._remove_file_from_active_view(src_path)
+                if dest_path is not None:
+                    self._rating_store.rename_path(src_path, dest_path)
+                self._remove_files_from_active_view([src_path])
             target_folder_name = dest_path.parent.name if dest_path else ""
             self._osd.show_toast(f"📦 {prefix}已移动到: {target_folder_name}")
             return
@@ -1012,6 +1622,16 @@ class MainWindow(QMainWindow):
         if op_type.startswith("copy"):
             tag = op_type.partition(":")[2]
             prefix = f"[{tag}] " if tag else ""
+            if isinstance(result_obj, list):
+                folder_name = (
+                    result_obj[0][1].parent.name
+                    if result_obj and isinstance(result_obj[0], tuple)
+                    else ""
+                )
+                self._osd.show_toast(
+                    f"📄 {prefix}已成对复制 ({len(result_obj)} 个文件) 到: {folder_name}"
+                )
+                return
             target_name = f"{dest_path.parent.name}/{dest_path.name}" if dest_path else ""
             self._osd.show_toast(f"📄 {prefix}已复制到: {target_name}")
             return
@@ -1026,9 +1646,12 @@ class MainWindow(QMainWindow):
     def _on_file_op_failed(self, _op_type: str, error_msg: str) -> None:
         self._osd.show_toast(f"⚠ 操作失败: {error_msg}", duration_ms=2500)
 
-    def _remove_file_from_active_view(self, removed_path: Path) -> None:
-        self._image_engine.invalidate_path(removed_path)
-        next_active = self._playlist.remove_path(removed_path)
+    def _remove_files_from_active_view(self, removed_paths: list[Path]) -> None:
+        for p in removed_paths:
+            self._image_engine.invalidate_path(p)
+            self._rating_store.remove_path(p, auto_save=False)
+        self._rating_store.save()
+        next_active = self._playlist.remove_paths(removed_paths)
         self._sync_all_list_views()
 
         if next_active is not None:
@@ -1036,10 +1659,14 @@ class MainWindow(QMainWindow):
         else:
             self._current_decoded = None
             self._secondary_decoded = None
+            self._compare_decoded = None
             self._current_metadata = None
             self._info_panel.clear_metadata()
             self._osd.clear_info_content()
             self._update_title_bar()
+
+    def _remove_file_from_active_view(self, removed_path: Path) -> None:
+        self._remove_files_from_active_view([removed_path])
 
     # -------------------- 主题与打开入口（含 ZIP / CBZ 漫画包） --------------------
 
@@ -1596,6 +2223,8 @@ class MainWindow(QMainWindow):
             self.toggle_fullscreen()
         elif self._is_mini_mode:
             self.toggle_mini_mode()
+        elif self._ab_compare_active:
+            self.set_ab_compare_mode(False)
         elif self._image_view.is_loupe_locked:
             self.toggle_loupe_lock()
         elif self.is_slideshow_running:
@@ -1616,6 +2245,7 @@ class MainWindow(QMainWindow):
             )
         self._config.transparent_bg = next_mode
         self._image_view.set_transparent_bg_mode(next_mode)
+        self._compare_view.set_transparent_bg_mode(next_mode)
         is_cb = next_mode == TransparentBgMode.CHECKERBOARD
         self._control_bar.set_checkerboard_checked(is_cb)
         self._osd.show_toast("透明背景: 棋盘格" if is_cb else "透明背景: 纯色底")
@@ -1669,6 +2299,8 @@ class MainWindow(QMainWindow):
         max_mb = stats.max_bytes / (1024.0 * 1024.0)
         heif_txt = "已启用 (pillow-heif)" if HEIF_AVAILABLE else "未安装（可选）"
         raw_txt = "已启用 (rawpy)" if RAWPY_AVAILABLE else "未安装（可选）"
+        arch_txt = describe_archive_backends()
+        icc_txt = "已开启 (Display P3 / AdobeRGB → sRGB)" if self._config.icc_color_management else "已关闭"
 
         is_dark = self._config.theme != "light"
         fg_col = "#e4e4e7" if is_dark else "#1f2937"
@@ -1679,12 +2311,13 @@ class MainWindow(QMainWindow):
             f"关于 {__app_display_name__}",
             f"<div style='color:{fg_col};'>"
             f"<h3 style='margin-bottom:4px;'>{__app_display_name__} v{__version__}</h3>"
-            f"<p style='margin-top:0;'>风格与交互参考 PotPlayer 的高性能本地图片与漫画查看器。</p>"
+            f"<p style='margin-top:0;'>风格与交互参考 PotPlayer 的高性能本地图片、相机 RAW 与漫画查看器。</p>"
             f"<ul>"
             f"<li><b>内存缓存占用：</b>{used_mb:.1f} MB / {max_mb:.0f} MB（已缓存 {stats.item_count} 张）</li>"
-            f"<li><b>ZIP / CBZ 漫画流式浏览：</b>内置支持（含双页模式与局部放大镜）</li>"
+            f"<li><b>漫画压缩包流式浏览：</b>{arch_txt}</li>"
+            f"<li><b>ICC 广色域色彩管理：</b>{icc_txt}</li>"
             f"<li><b>HEIC / AVIF 插件：</b>{heif_txt}</li>"
-            f"<li><b>相机 RAW 插件：</b>{raw_txt}（LibRaw 渐进真实解码 / 内嵌预览双模式）</li>"
+            f"<li><b>相机 RAW 插件：</b>{raw_txt}（LibRaw 渐进真实解码 / 内嵌预览 / RAW+JPG 成对）</li>"
             f"</ul>"
             f"<p style='color:{muted_col}; font-size:11px; margin-top:8px;'>{__credits__}</p>"
             f"</div>",
@@ -1772,6 +2405,18 @@ class MainWindow(QMainWindow):
         sm.register("view.loupe_toggle", self.toggle_loupe_lock)
         sm.register("view.pixel_hud", self.toggle_pixel_hud)
         sm.register("view.copy_pixel_hex", self.copy_cursor_pixel_hex)
+        sm.register("view.ab_compare", self.toggle_ab_compare_mode)
+        sm.register("view.ab_pin_ref", self.toggle_ab_pin_reference)
+        sm.register("view.icc_toggle", self.toggle_icc_color_management)
+        sm.register("pair.toggle_mode", self.toggle_pair_raw_jpeg_mode)
+        sm.register("pair.swap_member", self.swap_current_raw_jpg_pair)
+        sm.register("rating.toggle_pick", self.toggle_current_pick_star)
+        sm.register("rating.clear", lambda: self.set_current_star_rating(0))
+        for star_n in range(1, 6):
+            sm.register(
+                f"rating.rate_{star_n}",
+                lambda n=star_n: self.set_current_star_rating(n),
+            )
         sm.register("media.play_pause", self.toggle_animation_playback)
         sm.register("media.prev_frame", lambda: self.step_frame_or_page(-1))
         sm.register("media.next_frame", lambda: self.step_frame_or_page(1))
@@ -1800,7 +2445,7 @@ class MainWindow(QMainWindow):
         self._file_ops.operation_succeeded.connect(self._on_file_op_succeeded)
         self._file_ops.operation_failed.connect(self._on_file_op_failed)
 
-        # 画布信号
+        # 画布信号（主视口 A 与 AB 对比副视口 B 双向同步缩放与平移）
         self._image_view.open_file_requested.connect(self.prompt_open_file)
         self._image_view.open_folder_requested.connect(self.prompt_open_folder)
         self._image_view.prev_requested.connect(self.show_prev_image)
@@ -1808,12 +2453,25 @@ class MainWindow(QMainWindow):
         self._image_view.fullscreen_toggle_requested.connect(self.toggle_fullscreen)
         self._image_view.context_menu_requested.connect(self._popup_context_menu)
         self._image_view.zoom_changed.connect(self._on_zoom_changed)
+        self._image_view.viewport_synced_changed.connect(
+            lambda: self._sync_ab_viewport(self._image_view, self._compare_view)
+        )
         self._image_view.transform_changed.connect(self._refresh_info_osd_text)
         self._image_view.animation_state_changed.connect(self._on_media_state_changed)
         self._image_view.loupe_state_changed.connect(self._control_bar.set_loupe_checked)
         self._image_view.viewport_mouse_moved.connect(self._on_viewport_mouse_moved)
         self._image_view.roi_requested.connect(self._image_engine.request_roi)
         self._image_view.full_raw_requested.connect(self._on_full_raw_requested)
+
+        self._compare_view.prev_requested.connect(self.show_prev_image)
+        self._compare_view.next_requested.connect(self.show_next_image)
+        self._compare_view.fullscreen_toggle_requested.connect(self.toggle_fullscreen)
+        self._compare_view.context_menu_requested.connect(self._popup_context_menu)
+        self._compare_view.viewport_mouse_moved.connect(self._on_viewport_mouse_moved)
+        self._compare_view.viewport_synced_changed.connect(
+            lambda: self._sync_ab_viewport(self._compare_view, self._image_view)
+        )
+        self._compare_view.full_raw_requested.connect(self._on_compare_full_raw_requested)
 
         # 控制栏信号
         self._control_bar.open_file_clicked.connect(self.prompt_open_file)
@@ -1833,6 +2491,8 @@ class MainWindow(QMainWindow):
         self._control_bar.frame_next_clicked.connect(lambda: self.step_frame_or_page(1))
         self._control_bar.anim_speed_clicked.connect(self.cycle_animation_speed)
         self._control_bar.dual_page_toggled.connect(self.toggle_dual_page_mode)
+        self._control_bar.ab_compare_toggled.connect(self.toggle_ab_compare_mode)
+        self._control_bar.star_pick_clicked.connect(self.toggle_current_pick_star)
         self._control_bar.loupe_toggled.connect(self.toggle_loupe_lock)
         self._control_bar.checkerboard_toggled.connect(self.toggle_checkerboard_background)
         self._control_bar.folder_tree_toggled.connect(self.toggle_folder_tree_panel)
@@ -1857,6 +2517,11 @@ class MainWindow(QMainWindow):
         self._playlist_panel.row_activated.connect(self.jump_to_playlist_index)
         self._playlist_panel.sort_changed.connect(self._on_sort_changed)
         self._playlist_panel.filter_changed.connect(self._on_filter_changed)
+        self._playlist_panel.min_rating_filter_changed.connect(self.set_min_rating_filter)
+        self._playlist_panel.batch_export_rated_requested.connect(
+            self.prompt_batch_export_rated
+        )
+        self._playlist_panel.clear_ratings_requested.connect(self.clear_current_list_ratings)
         self._playlist_panel.recent_path_selected.connect(
             lambda p: self.open_path(p, record_recent=True)
         )
@@ -1868,8 +2533,9 @@ class MainWindow(QMainWindow):
         # 底部缩略图条
         self._thumbnail_strip.item_activated.connect(self.jump_to_playlist_index)
 
-        # 后台引擎（含双页解码与直方图回调）
+        # 后台引擎（含 AB 对比副图、双页解码与直方图回调）
         self._image_engine.image_ready.connect(self._on_image_decoded)
+        self._image_engine.compare_image_ready.connect(self._on_compare_image_decoded)
         self._image_engine.dual_images_ready.connect(self._on_dual_images_decoded)
         self._image_engine.roi_patch_ready.connect(self._image_view.apply_roi_patch)
         self._exif_extractor.metadata_ready.connect(self._on_exif_metadata_ready)
@@ -1896,6 +2562,7 @@ class MainWindow(QMainWindow):
         self._config.last_open_dir = str(archive_path.parent)
         self._playlist_panel.reset_filters_silently()
         self._playlist.set_filter(None, "")
+        self._playlist.set_min_rating_filter(0)
 
         self._folder_watcher.stop()
         self._folder_tree.set_current_folder(
@@ -1919,6 +2586,7 @@ class MainWindow(QMainWindow):
         self._config.last_open_dir = str(parent_dir)
         self._playlist_panel.reset_filters_silently()
         self._playlist.set_filter(None, "")
+        self._playlist.set_min_rating_filter(0)
 
         seed_entry = FileEntry.from_path(file_path)
         self._playlist.set_entries(
@@ -1937,6 +2605,7 @@ class MainWindow(QMainWindow):
         self._is_scanning_folder = True
         self._scan_mode = "single_seed"
         self._view_load_seq += 1
+        self._primary_target_path = file_path
         self._osd.set_status_badge("")
         self._update_title_bar()
         self._image_engine.request_image(file_path, preload_neighbors=[])
@@ -1953,6 +2622,7 @@ class MainWindow(QMainWindow):
         self._config.last_open_dir = str(folder_path)
         self._playlist_panel.reset_filters_silently()
         self._playlist.set_filter(None, "")
+        self._playlist.set_min_rating_filter(0)
 
         self._folder_tree.set_current_folder(
             folder_path,
@@ -2022,6 +2692,10 @@ class MainWindow(QMainWindow):
             selected_path = self._playlist.select_index(clamped_idx)
 
         self._sync_all_list_views()
+        if self._config.sync_xmp_sidecar and self._playlist.entries:
+            self._rating_store.import_xmp_ratings_for_entries(self._playlist.entries)
+            self._playlist_panel.refresh_badges()
+            self._thumbnail_strip.refresh_badges()
         if mode == "archive_open":
             self._osd.show_toast(f"📦 已载入漫画包: {folder.name}（共 {len(entries)} 页）")
 
@@ -2153,6 +2827,7 @@ class MainWindow(QMainWindow):
     def _record_recent(self, path: Path) -> None:
         self._config.add_recent_path(path)
         self._playlist_panel.set_recent_paths(self._config.recent_paths)
+        self._playlist_panel.set_rating_getter(self._rating_store.get_entry_rating)
 
     def _on_clear_recent(self) -> None:
         self._config.clear_recent_paths()
@@ -2173,6 +2848,7 @@ class MainWindow(QMainWindow):
         self._thumbnail_strip.set_entries(entries, current_index=curr_idx)
         self._control_bar.setNavigationEnabled(total > 0)
         self._control_bar.update_counter(curr_idx + 1 if curr_idx >= 0 else 0, total)
+        self._control_bar.set_star_rating(self.get_current_star_rating())
 
     def _sync_selection_across_panels(self) -> None:
         curr_idx = self._playlist.current_index
@@ -2180,9 +2856,10 @@ class MainWindow(QMainWindow):
         self._playlist_panel.update_current_index(curr_idx)
         self._thumbnail_strip.update_current_index(curr_idx)
         self._control_bar.update_counter(curr_idx + 1 if curr_idx >= 0 else 0, total)
+        self._control_bar.set_star_rating(self.get_current_star_rating())
 
     def _load_playlist_current(self) -> None:
-        """请求解码当前选中的图片（双页漫画模式且存在下一页时自动成对异步加载）。"""
+        """请求解码当前选中的图片（兼容 AB 双视口同步对比与双页漫画模式）。"""
         current = self._playlist.current_path
         if current is None:
             return
@@ -2191,6 +2868,7 @@ class MainWindow(QMainWindow):
         total = self._playlist.total_count
         self._control_bar.setNavigationEnabled(True)
         self._control_bar.update_counter(curr_idx + 1, total)
+        self._control_bar.set_star_rating(self.get_current_star_rating())
 
         self._view_load_seq += 1
         self._osd.set_status_badge("")
@@ -2202,6 +2880,29 @@ class MainWindow(QMainWindow):
             prefer_forward=self._last_nav_forward,
             loop_mode=self._config.loop_mode,
         )
+
+        # 分支 1：AB 双视口同步缩放/平移细节对比模式
+        if self._ab_compare_active:
+            left_path, right_path = self._resolve_ab_paths()
+            self._primary_target_path = left_path
+            self._compare_target_path = right_path
+            self._update_ab_corner_badges(left_path, right_path)
+            if left_path is not None:
+                # 若左侧为锁定基准图且已显示在同一路径且非强制重载，保留 A 视口不动，仅刷新右侧 B
+                need_reload_left = (
+                    self._preserve_view_on_reload_once
+                    or self._current_decoded is None
+                    or normalize_path_key(self._current_decoded.path) != normalize_path_key(left_path)
+                )
+                if need_reload_left:
+                    self._image_engine.request_image(left_path, preload_neighbors=neighbors)
+            if right_path is not None:
+                self._image_engine.request_compare_image(right_path)
+            self._update_title_bar()
+            return
+
+        self._primary_target_path = current
+        self._compare_target_path = None
 
         if self._config.dual_page_mode and (curr_idx + 1) < total:
             second_path = self._playlist.entries[curr_idx + 1].path
@@ -2220,8 +2921,8 @@ class MainWindow(QMainWindow):
 
     def _on_full_raw_requested(self, path: Path) -> None:
         """当用户缩放到 ≥100% 或激活局部放大镜时，按需触发第三步 RAW 全尺寸精解。"""
-        current = self._playlist.current_path
-        if current is None or normalize_path_key(current) != normalize_path_key(path):
+        expected = self._primary_target_path or self._playlist.current_path
+        if expected is None or normalize_path_key(expected) != normalize_path_key(path):
             return
         status = self._image_engine.request_full_raw(path)
         if status in ("started", "inflight"):
@@ -2231,8 +2932,8 @@ class MainWindow(QMainWindow):
     def _on_image_decoded(self, decoded_obj: object) -> None:
         if not isinstance(decoded_obj, DecodedImage):
             return
-        current = self._playlist.current_path
-        if current is not None and normalize_path_key(decoded_obj.path) != normalize_path_key(current):
+        expected = self._primary_target_path or self._playlist.current_path
+        if expected is not None and normalize_path_key(decoded_obj.path) != normalize_path_key(expected):
             return
 
         is_same_seq_upgrade = (
@@ -2240,12 +2941,15 @@ class MainWindow(QMainWindow):
             and self._current_decoded is not None
             and normalize_path_key(self._current_decoded.path) == normalize_path_key(decoded_obj.path)
         )
-        preserve_view_reload = (
-            self._preserve_view_on_reload_once
-            and self._current_decoded is not None
-            and normalize_path_key(self._current_decoded.path) == normalize_path_key(decoded_obj.path)
+        preserve_view_reload = self._preserve_view_on_reload_once and (
+            self._preserve_view_cross_path_once
+            or (
+                self._current_decoded is not None
+                and normalize_path_key(self._current_decoded.path) == normalize_path_key(decoded_obj.path)
+            )
         )
         self._preserve_view_on_reload_once = False
+        self._preserve_view_cross_path_once = False
         self._rendered_load_seq = self._view_load_seq
 
         self._current_decoded = decoded_obj
@@ -2274,6 +2978,10 @@ class MainWindow(QMainWindow):
                 )
         finally:
             self._suppress_zoom_osd = False
+
+        if self._ab_compare_active:
+            self._sync_ab_viewport(self._image_view, self._compare_view)
+            self._update_ab_corner_badges(self._primary_target_path, self._compare_target_path)
 
         self._post_display_metadata_and_histogram(decoded_obj)
 
@@ -2333,6 +3041,8 @@ class MainWindow(QMainWindow):
             color_mode=decoded_obj.color_mode,
             multi_info=multi_desc,
             decode_source=decoded_obj.raw_source_label,
+            icc_profile=decoded_obj.icc_profile_name,
+            rating=self.get_current_star_rating(),
         )
         # 直方图严格基于最终真实解码图像计算：跳过 Stage 1 临时内嵌占位图，避免先闪出相机风格直方图
         if decoded_obj.is_valid and not decoded_obj.is_raw_placeholder:
@@ -2346,8 +3056,8 @@ class MainWindow(QMainWindow):
     def _on_exif_metadata_ready(self, meta_obj: object) -> None:
         if not isinstance(meta_obj, ImageMetadata):
             return
-        current = self._playlist.current_path
-        if current is None or normalize_path_key(meta_obj.path) != normalize_path_key(current):
+        expected = self._primary_target_path or self._playlist.current_path
+        if expected is None or normalize_path_key(meta_obj.path) != normalize_path_key(expected):
             return
         self._current_metadata = meta_obj
         self._info_panel.display_metadata(meta_obj)
@@ -2356,8 +3066,8 @@ class MainWindow(QMainWindow):
     def _on_histogram_ready(self, hist_obj: object) -> None:
         if not isinstance(hist_obj, HistogramData):
             return
-        current = self._playlist.current_path
-        if current is None or normalize_path_key(hist_obj.path) != normalize_path_key(current):
+        expected = self._primary_target_path or self._playlist.current_path
+        if expected is None or normalize_path_key(hist_obj.path) != normalize_path_key(expected):
             return
         self._info_panel.update_histogram(hist_obj)
 
@@ -2450,6 +3160,8 @@ class MainWindow(QMainWindow):
 
             if decoded.raw_source_label:
                 lines.append(f"🎞 {decoded.raw_source_label}")
+            if decoded.icc_profile_name:
+                lines.append(f"🎨 ICC: {decoded.icc_profile_name}")
 
             if self._image_view.is_animated:
                 st_txt = "播放中" if self._image_view.is_animation_playing else "已暂停"
@@ -2461,6 +3173,18 @@ class MainWindow(QMainWindow):
                 lines.append(
                     f"📑 多页文档 · 第 {decoded.page_index + 1} / {decoded.page_count} 页"
                 )
+
+        curr_entry = self._playlist.current_entry
+        curr_star = self.get_current_star_rating()
+        extra_tags: list[str] = []
+        if curr_entry is not None and curr_entry.is_paired and curr_entry.companion_path is not None:
+            extra_tags.append(
+                f"🔗 {curr_entry.pair_badge_text}（按 G 切 {curr_entry.companion_path.suffix.upper().lstrip('.')}）"
+            )
+        if curr_star > 0:
+            extra_tags.append(f"⭐ {format_stars_text(curr_star, show_empty=True)}")
+        if extra_tags:
+            lines.append(" · ".join(extra_tags))
 
         if self._current_metadata is not None and self._current_metadata.has_exif:
             summary = self._current_metadata.brief_exif_summary()
@@ -2499,6 +3223,14 @@ class MainWindow(QMainWindow):
             index_part = f"{idx}/{total}{scan_suffix}" if total > 0 else "1/1"
 
         parts: list[str] = [disp_name, index_part]
+        curr_entry = self._playlist.current_entry
+        if curr_entry is not None and curr_entry.is_paired:
+            parts.append(f"[{curr_entry.pair_badge_text}]")
+        curr_star = self.get_current_star_rating()
+        if curr_star > 0:
+            parts.append("★" * curr_star)
+        if self._ab_compare_active and self._compare_target_path is not None:
+            parts.append(f"AB对比: {display_name_for_path(self._compare_target_path)}")
 
         decoded = self._current_decoded
         if (

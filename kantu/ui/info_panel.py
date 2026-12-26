@@ -273,12 +273,13 @@ class InfoPanel(QFrame):
         )
         if meta.decode_source:
             basic_rows.append((self._tr.tr("info.decode_source"), meta.decode_source))
-        basic_rows.extend(
-            [
-                ("色彩模式", meta.color_mode),
-                ("修改时间", meta.modified_time or "-"),
-            ]
-        )
+        basic_rows.append(("色彩模式", meta.color_mode))
+        if meta.icc_profile:
+            basic_rows.append((self._tr.tr("info.icc_profile"), meta.icc_profile))
+        if meta.rating > 0:
+            stars_vis = ("★" * meta.rating) + ("☆" * (5 - meta.rating))
+            basic_rows.append((self._tr.tr("info.rating"), f"{stars_vis} ({meta.rating} 星)"))
+        basic_rows.append(("修改时间", meta.modified_time or "-"))
 
         for key_label, val_text in basic_rows:
             row_item = QTreeWidgetItem([key_label, val_text])

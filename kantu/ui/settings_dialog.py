@@ -271,6 +271,24 @@ class SettingsDialog(QDialog):
         self._chk_auto_wide = QCheckBox("双页模式下遇到宽幅跨页大图自动单页独占展示", grp_nav)
         self._chk_auto_wide.setChecked(self._config.auto_single_wide_page)
 
+        self._chk_pair_raw_jpg = QCheckBox(
+            "开启 RAW + JPG 同名成对折叠联动（删除/重命名/分拣同步作用于两文件，按 G 切换）",
+            grp_nav,
+        )
+        self._chk_pair_raw_jpg.setChecked(self._config.pair_raw_jpeg)
+
+        self._chk_pair_prefer_raw = QCheckBox(
+            "成对折叠时默认优先展示 RAW（取消勾选则默认优先展示 JPG 极速翻片）",
+            grp_nav,
+        )
+        self._chk_pair_prefer_raw.setChecked(self._config.pair_prefer_raw)
+
+        self._chk_sync_xmp = QCheckBox(
+            "标星时同步读写同名 .xmp 侧车文件（兼容 Adobe Lightroom / Bridge，绝不改原图）",
+            grp_nav,
+        )
+        self._chk_sync_xmp.setChecked(self._config.sync_xmp_sidecar)
+
         form.addRow("默认缩放模式：", self._cmb_zoom_mode)
         form.addRow("鼠标滚轮行为：", self._cmb_wheel)
         form.addRow("首尾边界策略：", self._cmb_loop)
@@ -278,6 +296,9 @@ class SettingsDialog(QDialog):
         form.addRow("后台预加载范围：", self._spn_preload)
         form.addRow("漫画双页阅读方向：", self._cmb_manga_dir)
         form.addRow("", self._chk_auto_wide)
+        form.addRow("", self._chk_pair_raw_jpg)
+        form.addRow("", self._chk_pair_prefer_raw)
+        form.addRow("", self._chk_sync_xmp)
 
         # 快速分拣槽位（槽位 1~9）
         grp_slots = QGroupBox("快速分拣目标文件夹（默认快捷键 Alt+1 ~ Alt+9，可在快捷键页修改）", page)
@@ -371,6 +392,12 @@ class SettingsDialog(QDialog):
         self._chk_autohide_bar = QCheckBox("浏览图片时鼠标离开底部自动隐藏悬浮控制栏", grp_disp)
         self._chk_autohide_bar.setChecked(self._config.control_bar_autohide)
 
+        self._chk_icc_manage = QCheckBox(
+            "开启 ICC 广色域色彩管理（后台自动将 Display P3 / AdobeRGB / CMYK ICC 转至 sRGB）",
+            grp_disp,
+        )
+        self._chk_icc_manage.setChecked(self._config.icc_color_management)
+
         self._spn_loupe_zoom = QSpinBox(grp_disp)
         self._spn_loupe_zoom.setRange(2, 16)
         self._spn_loupe_zoom.setSuffix("x（按住 Z 键或鼠标中键局部放大倍率）")
@@ -380,6 +407,7 @@ class SettingsDialog(QDialog):
         form.addRow("透明通道显示：", self._cmb_trans_bg)
         form.addRow("局部放大镜倍率：", self._spn_loupe_zoom)
         form.addRow("", self._chk_smooth)
+        form.addRow("", self._chk_icc_manage)
         form.addRow("", self._chk_autohide_bar)
 
         grp_raw = QGroupBox("相机 RAW 显示与解码（RW2 / CR2 / CR3 / NEF / ARW / DNG / ORF / RAF）", page)
@@ -686,6 +714,9 @@ class SettingsDialog(QDialog):
         cfg.preload_count = self._spn_preload.value()
         cfg.manga_right_to_left = bool(self._cmb_manga_dir.currentData())
         cfg.auto_single_wide_page = self._chk_auto_wide.isChecked()
+        cfg.pair_raw_jpeg = self._chk_pair_raw_jpg.isChecked()
+        cfg.pair_prefer_raw = self._chk_pair_prefer_raw.isChecked()
+        cfg.sync_xmp_sidecar = self._chk_sync_xmp.isChecked()
 
         new_slots: list[QuickSortSlot] = []
         for idx in range(QUICK_SORT_SLOT_COUNT):
@@ -698,6 +729,7 @@ class SettingsDialog(QDialog):
         cfg.transparent_bg = TransparentBgMode(self._cmb_trans_bg.currentData())
         cfg.loupe_zoom = float(self._spn_loupe_zoom.value())
         cfg.smooth_scaling = self._chk_smooth.isChecked()
+        cfg.icc_color_management = self._chk_icc_manage.isChecked()
         cfg.control_bar_autohide = self._chk_autohide_bar.isChecked()
         cfg.raw_display_mode = RawDisplayMode(self._cmb_raw_mode.currentData())
         cfg.raw_white_balance = RawWhiteBalance(self._cmb_raw_wb.currentData())

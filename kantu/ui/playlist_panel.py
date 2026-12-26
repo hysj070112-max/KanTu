@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
@@ -46,6 +47,7 @@ from kantu.core.playlist import FileEntry
 
 ROLE_FILE_ENTRY: Final[int] = int(Qt.ItemDataRole.UserRole) + 1
 ROLE_IS_CURRENT: Final[int] = int(Qt.ItemDataRole.UserRole) + 2
+ROLE_RATING: Final[int] = int(Qt.ItemDataRole.UserRole) + 3
 ROW_HEIGHT_PX: Final[int] = 28
 
 
@@ -68,6 +70,10 @@ class PlaylistListModel(QAbstractListModel):
         super().__init__(parent)
         self._entries: list[FileEntry] = []
         self._current_row: int = -1
+        self._rating_getter: Callable[[FileEntry], int] | None = None
+
+    def set_rating_getter(self, getter: Callable[[FileEntry], int] | None) -> None:
+        self._rating_getter = getter
 
     @property
     def current_row(self) -> int:
@@ -101,6 +107,8 @@ class PlaylistListModel(QAbstractListModel):
             return entry
         if role == ROLE_IS_CURRENT:
             return row == self._current_row
+        if role == ROLE_RATING:
+            return self._rating_getter(entry) if self._rating_getter is not None else 0
         return None
 
     def set_entries(self, entries: list[FileEntry], current_row: int = -1) -> None:
@@ -190,14 +198,13 @@ class PlaylistItemDelegate(QStyledItemDelegate):
             num_str,
         )
 
-        # 3. 右侧文件大小
+        # 3. 右侧文件大小、星级与 RAW+JPG 成对徽章
+        right_cursor = row_rect.right() - 6
         size_str = _short_size_text(entry.size)
-        size_width = (
-            painter.fontMetrics().horizontalAdvance(size_str) + 10 if size_str else 0
-        )
         if size_str:
+            size_width = painter.fontMetrics().horizontalAdvance(size_str) + 8
             size_rect = QRect(
-                row_rect.right() - size_width - 6,
+                right_cursor - size_width,
                 row_rect.top(),
                 size_width,
                 row_rect.height(),
@@ -207,6 +214,37 @@ class PlaylistItemDelegate(QStyledItemDelegate):
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 size_str,
             )
+            right_cursor -= size_width + 4
+
+        rating_val = int(index.data(ROLE_RATING) or 0)
+        if rating_val > 0:
+            star_txt = "★" * min(5, rating_val)
+            star_w = painter.fontMetrics().horizontalAdvance(star_txt) + 6
+            star_rect = QRect(right_cursor - star_w, row_rect.top(), star_w, row_rect.height())
+            painter.setPen(QColor("#fbbf24"))
+            painter.drawText(
+                star_rect,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                star_txt,
+            )
+            right_cursor -= star_w + 3
+
+        if entry.is_paired:
+            badge_txt = entry.pair_badge_text
+            bw = painter.fontMetrics().horizontalAdvance(badge_txt) + 8
+            bh = 16
+            badge_rect = QRect(
+                right_cursor - bw,
+                row_rect.top() + (row_rect.height() - bh) // 2,
+                bw,
+                bh,
+            )
+            painter.setBrush(QColor(14, 116, 144, 185) if self._is_dark else QColor(2, 132, 199, 38))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(badge_rect, 3, 3)
+            painter.setPen(QColor("#bae6fd") if self._is_dark else QColor("#0369a1"))
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+            right_cursor -= bw + 4
 
         # 4. 中间文件名（超长自动省略）
         painter.setFont(self._font_main)
@@ -217,7 +255,7 @@ class PlaylistItemDelegate(QStyledItemDelegate):
         painter.setPen(name_color)
 
         name_left = num_rect.right() + 4
-        name_right = row_rect.right() - size_width - 10
+        name_right = right_cursor - 4
         avail_w = max(24, name_right - name_left)
         elided_name = painter.fontMetrics().elidedText(
             entry.name,
@@ -254,6 +292,9 @@ class PlaylistPanel(QFrame):
     row_activated = Signal(int)                     # 用户点击跳转到第 N 张
     sort_changed = Signal(object, bool, bool)       # SortField, ascending, reshuffle
     filter_changed = Signal(object, str)            # set[str] | None, keyword
+    min_rating_filter_changed = Signal(int)         # 0=全部, 1~5=仅显示 ≥N 星
+    batch_export_rated_requested = Signal(bool)     # False=批量复制到目录, True=批量移动到目录
+    clear_ratings_requested = Signal()              # 清除当前列表所有星级
     recent_path_selected = Signal(Path)             # 选择打开某条最近文件/文件夹
     clear_recent_requested = Signal()               # 清空最近打开记录
     close_requested = Signal()                      # 收起右侧面板 (F6)
@@ -273,6 +314,7 @@ class PlaylistPanel(QFrame):
         self._sort_ascending: bool = initial_ascending
         self._available_exts: dict[str, int] = {}
         self._selected_exts: set[str] | None = None
+        self._min_rating: int = 0
         self._recent_paths: list[str] = []
 
         root_layout = QVBoxLayout(self)
@@ -332,6 +374,7 @@ class PlaylistPanel(QFrame):
             (SortField.CTIME, self._tr.tr("playlist.sort_ctime")),
             (SortField.SIZE, self._tr.tr("playlist.sort_size")),
             (SortField.EXT, self._tr.tr("playlist.sort_ext")),
+            (SortField.RATING, self._tr.tr("playlist.sort_rating")),
             (SortField.RANDOM, self._tr.tr("playlist.sort_random")),
         ]
         for idx, (field_enum, label) in enumerate(self._sort_items):
@@ -356,9 +399,17 @@ class PlaylistPanel(QFrame):
         self._btn_ext_filter.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_ext_filter.clicked.connect(self._popup_ext_filter_menu)
 
+        self._btn_star_filter = QPushButton("★ ▾", toolbar)
+        self._btn_star_filter.setObjectName("PanelSmallBtn")
+        self._btn_star_filter.setToolTip("按星级筛选过片篮 / 批量导出已标星图片")
+        self._btn_star_filter.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_star_filter.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_star_filter.clicked.connect(self._popup_star_filter_menu)
+
         sort_row.addWidget(self._cmb_sort, 1)
         sort_row.addWidget(self._btn_order)
         sort_row.addWidget(self._btn_ext_filter)
+        sort_row.addWidget(self._btn_star_filter)
 
         # 第二行：文件名关键字实时搜索框
         self._edit_search = _SearchLineEdit(toolbar)
@@ -405,6 +456,15 @@ class PlaylistPanel(QFrame):
         self._delegate.set_dark_mode(is_dark)
         self._list_view.viewport().update()
 
+    def set_rating_getter(self, getter: Callable[[FileEntry], int] | None) -> None:
+        """注入星级查询函数，用于在虚拟化列表行内 0ms 绘制金色星标。"""
+        self._model.set_rating_getter(getter)
+        self._list_view.viewport().update()
+
+    def refresh_badges(self) -> None:
+        """星级或 RAW+JPG 成对状态变化后即时重绘可见行。"""
+        self._list_view.viewport().update()
+
     def set_recent_paths(self, paths: list[str]) -> None:
         """同步最近打开路径记录。"""
         self._recent_paths = list(paths)
@@ -443,13 +503,65 @@ class PlaylistPanel(QFrame):
         self._scroll_to_row(current_index)
 
     def reset_filters_silently(self) -> None:
-        """切换全新目录时重置筛选框与格式过滤器（不触发冗余信号）。"""
+        """切换全新目录时重置筛选框、格式与星级过滤器（不触发冗余信号）。"""
         self._search_timer.stop()
         self._selected_exts = None
+        self._min_rating = 0
         self._edit_search.blockSignals(True)
         self._edit_search.clear()
         self._edit_search.blockSignals(False)
         self._refresh_ext_button_text()
+        self._refresh_star_button_text()
+
+    def set_min_rating_display(self, min_rating: int) -> None:
+        self._min_rating = max(0, min(5, int(min_rating)))
+        self._refresh_star_button_text()
+
+    def _popup_star_filter_menu(self) -> None:
+        """弹出星级筛选过片篮与批量导出菜单。"""
+        menu = QMenu(self)
+        choices = [
+            (0, "显示全部图片（不限星级）"),
+            (1, "★ 仅看已标星 (1 星及以上)"),
+            (2, "★★ 2 星及以上"),
+            (3, "★★★ 3 星及以上"),
+            (4, "★★★★ 4 星及以上"),
+            (5, "★★★★★ 仅看 5 星精选"),
+        ]
+        for val, label in choices:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(self._min_rating == val)
+            act.triggered.connect(lambda _c=False, v=val: self._select_min_rating(v))
+            menu.addAction(act)
+
+        menu.addSeparator()
+        act_exp_copy = QAction("📤 批量复制已标星图片到文件夹...", menu)
+        act_exp_copy.triggered.connect(lambda: self.batch_export_rated_requested.emit(False))
+        menu.addAction(act_exp_copy)
+
+        act_exp_move = QAction("📦 批量移动已标星图片到文件夹...", menu)
+        act_exp_move.triggered.connect(lambda: self.batch_export_rated_requested.emit(True))
+        menu.addAction(act_exp_move)
+
+        menu.addSeparator()
+        act_clear = QAction("🧹 清除当前列表全部星级", menu)
+        act_clear.triggered.connect(self.clear_ratings_requested.emit)
+        menu.addAction(act_clear)
+
+        pos = self._btn_star_filter.mapToGlobal(self._btn_star_filter.rect().bottomLeft())
+        menu.exec(pos)
+
+    def _select_min_rating(self, min_rating: int) -> None:
+        self._min_rating = max(0, min(5, int(min_rating)))
+        self._refresh_star_button_text()
+        self.min_rating_filter_changed.emit(self._min_rating)
+
+    def _refresh_star_button_text(self) -> None:
+        if self._min_rating <= 0:
+            self._btn_star_filter.setText("★ ▾")
+        else:
+            self._btn_star_filter.setText(f"★{self._min_rating}+ ▾")
 
     def popup_recent_menu_at(self, anchor_widget: QWidget) -> None:
         """在指定按钮下方弹出最近打开的文件/文件夹菜单（供控制栏和本面板共用）。"""

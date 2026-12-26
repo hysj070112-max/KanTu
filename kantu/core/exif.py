@@ -39,6 +39,8 @@ class ImageMetadata:
     modified_time: str
     multi_info: str = ""      # 如 "动图 (24 帧)" 或 "多页 TIFF (第 2/5 页)"
     decode_source: str = ""   # 如 "RAW · LibRaw 解码（半尺寸）" / "RAW · 相机内嵌预览"
+    icc_profile: str = ""     # 如 "Display P3 → sRGB" / "Adobe RGB (1998) → sRGB"
+    rating: int = 0           # 星级评分 0~5（非破坏性外部索引/XMP 侧车）
 
     # EXIF 拍摄字段（缺失时为空字符串）
     camera: str = ""
@@ -265,6 +267,8 @@ def extract_image_metadata(
     known_color_mode: str = "",
     multi_info: str = "",
     decode_source: str = "",
+    known_icc_profile: str = "",
+    rating: int = 0,
 ) -> ImageMetadata:
     """在后台线程提取图片的基础文件属性与 EXIF 拍摄参数（兼容 RW2/CR3/RAF 等相机 RAW 元数据回退）。"""
     file_size = 0
@@ -300,6 +304,7 @@ def extract_image_metadata(
     focal_length = ""
     date_taken = ""
     gps = ""
+    icc_profile = known_icc_profile
 
     try:
         open_target: Any = io.BytesIO(raw_mem_bytes) if raw_mem_bytes is not None else path
@@ -310,6 +315,17 @@ def extract_image_metadata(
                 fmt_name = img.format.upper()
             if not known_color_mode and img.mode:
                 color_mode = img.mode
+            if not icc_profile:
+                icc_raw = img.info.get("icc_profile")
+                if isinstance(icc_raw, (bytes, bytearray)) and icc_raw:
+                    try:
+                        from PIL import ImageCms
+
+                        prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_raw))
+                        desc = (ImageCms.getProfileDescription(prof) or "").strip()
+                        icc_profile = desc or "Embedded ICC"
+                    except Exception:
+                        icc_profile = "Embedded ICC"
 
             exif = img.getexif()
             if exif:
@@ -391,6 +407,8 @@ def extract_image_metadata(
         modified_time=mtime_str,
         multi_info=multi_info,
         decode_source=decode_source,
+        icc_profile=icc_profile,
+        rating=max(0, min(5, int(rating))),
         camera=camera,
         lens=lens,
         aperture=aperture,
@@ -417,6 +435,8 @@ class _ExifExtractRunnable(QRunnable):
         color_mode: str,
         multi_info: str,
         decode_source: str,
+        icc_profile: str,
+        rating: int,
         signals: _ExifWorkerSignals,
     ) -> None:
         super().__init__()
@@ -429,6 +449,8 @@ class _ExifExtractRunnable(QRunnable):
         self._color_mode = color_mode
         self._multi_info = multi_info
         self._decode_source = decode_source
+        self._icc_profile = icc_profile
+        self._rating = rating
         self._signals = signals
 
     def run(self) -> None:
@@ -440,6 +462,8 @@ class _ExifExtractRunnable(QRunnable):
             known_color_mode=self._color_mode,
             multi_info=self._multi_info,
             decode_source=self._decode_source,
+            known_icc_profile=self._icc_profile,
+            rating=self._rating,
         )
         try:
             self._signals.finished.emit(self._req_id, meta)
@@ -471,6 +495,8 @@ class AsyncExifExtractor(QObject):
         color_mode: str = "",
         multi_info: str = "",
         decode_source: str = "",
+        icc_profile: str = "",
+        rating: int = 0,
     ) -> None:
         """发起异步元数据读取任务。"""
         self._req_id += 1
@@ -488,6 +514,8 @@ class AsyncExifExtractor(QObject):
             color_mode=color_mode,
             multi_info=multi_info,
             decode_source=decode_source,
+            icc_profile=icc_profile,
+            rating=rating,
             signals=sig,
         )
         self._pool.start(task, 20)
