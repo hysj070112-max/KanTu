@@ -1,6 +1,6 @@
 # KanTu（看图器）
 
-一款风格和交互参考 **PotPlayer** 的高性能 Windows 本地图片与漫画查看器，基于 **Python 3.11+ & PySide6** 构建。核心聚焦于**“打开快、切图顺、功能全”**的纯粹本地看图体验：冷启动 < 1 秒、零 UI 线程 I/O 阻塞、512MB LRU 内存预解码缓存、万图目录虚拟化秒开、LibRaw 三阶段渐进式真实 RAW 解码、免解压 ZIP/CBZ 双页漫画浏览、完整分级右键菜单、全快捷键可视化自定义以及屏幕 OSD 叠加提示。
+一款风格和交互参考 **PotPlayer** 的高性能 Windows 本地图片与漫画查看器，基于 **Python 3.11+ & PySide6** 构建。核心聚焦于**“打开快、切图顺、功能全”**的纯粹本地看图体验：冷启动 < 1 秒、零 UI 线程 I/O 阻塞、512MB LRU 内存预解码缓存、万图目录虚拟化秒开、LibRaw 三阶段渐进式真实 RAW 解码、RAW+JPG 同名成对联动、双图同步缩放 AB 细节对比、无损标星选片与 XMP 侧车、ICC 广色域色彩管理、免解压 ZIP/CBZ/7Z/CB7/RAR/CBR 双页漫画浏览、完整分级右键菜单与屏幕 OSD 叠加提示。
 
 ---
 
@@ -9,8 +9,8 @@
 **KanTu** is a fast, keyboard-driven, PotPlayer-inspired local image, camera RAW, and manga viewer for Windows built with **Python 3.11+ and PySide6**.
 
 * **Pure Viewing Performance**: Sub-second cold start, zero UI-thread I/O, background directional preloading with a byte-bounded 512 MB LRU RAM cache, and virtualized playlist/filmstrip views with two-tier (RAM + sharded disk) thumbnail caching capable of opening 10,000-image folders smoothly.
-* **True Camera RAW & Wide Format Support**: Progressive 3-stage **LibRaw** sensor decoding (`RW2`, `CR2`, `CR3`, `NEF`, `ARW`, `DNG`, `ORF`, `RAF`) with one-click switching between *True LibRaw Decode* and *Camera Embedded Preview*, alongside `JPG`, `PNG`, `WebP`, animated `GIF`/`WebP`/`APNG`, multi-page `TIFF`, `SVG`, `PSD`, `TGA`, `ICO`, and `HEIC`/`AVIF`.
-* **Zero-Extraction Manga Mode**: Stream `.zip` / `.cbz` archives directly in memory with Dual-Page spread layout (Left-to-Right or Japanese Right-to-Left), wide-spread auto-solo detection, interactive pixel Loupe (`Z` / Middle-Click), RGB/Luminance Histogram, and full PotPlayer-style hierarchical right-click menus.
+* **True Camera RAW, ICC Color Management & Photographer Culling**: Progressive 3-stage **LibRaw** sensor decoding (`RW2`, `CR2`, `CR3`, `NEF`, `ARW`, `DNG`, `ORF`, `RAF`), **RAW+JPG Pair Mode** (`Alt+G` / `G` instant swap + linked Delete/Rename/Quick-Sort), **Synchronized Split-View AB Compare** (`B` / `Shift+B` pinned reference), **Non-Destructive 1–5★ Rating & Optional XMP Sidecar**, and **ICC Wide-Gamut Color Management** (`Display P3` / `AdobeRGB` → `sRGB`).
+* **Zero-Extraction Manga Mode**: Stream `.zip` / `.cbz` / `.7z` / `.cb7` / `.rar` / `.cbr` archives directly in memory with Dual-Page spread layout (Left-to-Right or Japanese Right-to-Left), wide-spread auto-solo detection, interactive pixel Loupe (`Z` / Middle-Click), RGB/Luminance Histogram, and full PotPlayer-style hierarchical right-click menus.
 
 ---
 
@@ -37,9 +37,12 @@
   * **虚拟化面板 + 两级缩略图缓存**：播放列表与底部缩略图条采用 `QListView` + 自绘 `QStyledItemDelegate`（零逐图 `QWidget`），配合 L1 内存 + L2 分片磁盘缓存（`%LOCALAPPDATA%\KanTu\thumbnails`），滚动时仅加载可见项。
 * **全格式覆盖、三阶段真实 RAW 解码与免解压漫画模式**
   * **常规与专业格式**：`JPG/JPEG`、`PNG`、`BMP`、`GIF`（多帧播放/暂停/双向逐帧/0.25x~4x 变速）、`WebP`（含动图）、`TIFF`（含多页翻页）、`ICO`、`SVG`（矢量高清渲染）、`TGA`、`PSD`（合成图只读）、`HEIC/HEIF/AVIF`（`pillow-heif`）。
-  * **相机 RAW 三阶段渐进解码**：兼容松下 `RW2`、佳能 `CR2/CR3`、尼康 `NEF`、索尼 `ARW`、`DNG`、奥林巴斯 `ORF`、富士 `RAF` 等。
-  * **ZIP / CBZ 免解压漫画模式**：仅读取压缩包中央目录并直接走内存字节流解码，零临时文件落盘；支持**双页并排阅读**（从左到右 / 日漫从右到左、宽幅跨页大图自动单页独占、`Shift+←/→` 单页微调对齐）。
+  * **相机 RAW 三阶段渐进解码 + RAW+JPG 成对联动**：兼容松下 `RW2`、佳能 `CR2/CR3`、尼康 `NEF`、索尼 `ARW`、`DNG`、奥林巴斯 `ORF`、富士 `RAF` 等；开启成对模式（`Alt+G`）后自动折叠同目录同名 `RAW+JPG`，按 `G` 原地保持缩放焦点瞬切 `RAW ↔ JPG`，删除/重命名/分拣同步作用于两文件。
+  * **ICC 广色域色彩管理（`Alt+I`）**：工作线程自动识别并转换 `Display P3`、`AdobeRGB`、`ProPhoto RGB` 及 `CMYK ICC` 至 `sRGB` 显示，消除发灰或过饱和偏色。
+  * **ZIP / CBZ / 7Z / CB7 / RAR / CBR 免解压漫画模式**：零临时文件落盘内存流式解码（内置 `zipfile` + 7-Zip CLI + Windows 原生 `libarchive` 多级自动适配）；支持**双页并排阅读**（从左到右 / 日漫从右到左、宽幅跨页大图自动单页独占、`Shift+←/→` 单页微调对齐）。
 * **专业检视辅助与类 PotPlayer 交互**
+  * **双视口同步缩放/平移 AB 细节对比（`B` / `Shift+B`）**：左右独立视口放大至 200%+ 拖拽时双向实时同步归一化视野坐标与等效放大倍率；支持自动对比 `RAW vs JPG`，或按 `Shift+B` 锁定基准图 A，连拍挑最清晰一张一步到位。
+  * **无损标星选片与 XMP 侧车互通（`M` / `Ctrl+Shift+1~5`）**：绝不修改原图文件，支持按星级筛选/排序、缩略图金色星标、可选同步标准 `.xmp` 侧车（互通 Lightroom / Bridge），以及一键批量复制/移动全部已标星图片（含配对 RAW）到目标目录。
   * **完整分级右键菜单**：所有核心功能与当前快捷键均可从右键菜单一键触达。
   * **局部高清放大镜与像素取色器**：按住 `Z` 键或鼠标中键即时浮现像素级放大镜与中心十字准星（`Shift+Z` 锁定常驻），实时显示原图 `(X, Y)` 坐标、`RGB` 与 `#HEX` 色值（`C` 键常驻拾色胶囊，`Alt+C` 复制 `#HEX`）。
   * **256 阶 RGB/亮度直方图与 EXIF 面板**：异步展示相机、镜头、光圈、快门、ISO、等效焦距、拍摄时间、GPS 及 RAW 显示来源（双击任意行即可复制）；按 `Tab` 在画面左上角开关简要信息 OSD。
@@ -70,11 +73,11 @@
 
 前往本仓库的 [**Releases**](../../releases) 页面下载最新版本：
 
-1. **Windows 安装版（推荐）**：`KanTu-Setup-1.1.0-x64.exe`
+1. **Windows 安装版（推荐）**：`KanTu-Setup-1.2.0-x64.exe`
    * 支持简体中文与英文安装界面。
    * 默认按**当前用户免管理员权限安装**（`%LOCALAPPDATA%\Programs\KanTu`），也可在启动弹窗中选择“为所有用户安装”。
-   * 安装过程中可按需勾选创建桌面快捷方式与关联常见图片/RAW/CBZ 格式（写入 `HKCU`）。
-2. **Windows 绿色便携版**：`KanTu-1.1.0-portable-x64.zip`
+   * 安装过程中可按需勾选创建桌面快捷方式与关联常见图片/RAW/CBZ/CB7/CBR 格式（写入 `HKCU`）。
+2. **Windows 绿色便携版**：`KanTu-1.2.0-portable-x64.zip`
    * 解压至任意目录，双击 `KanTu\KanTu.exe` 即可运行，无需安装 Python。
 
 ---
@@ -83,7 +86,7 @@
 
 | 操作功能 | 默认按键 |
 |---|---|
-| 打开图片或 ZIP/CBZ 漫画包 / 打开文件夹 | `Ctrl+O` / `Ctrl+Shift+O` |
+| 打开图片或漫画包 (ZIP/CBZ/7Z/CB7/RAR/CBR) / 打开文件夹 | `Ctrl+O` / `Ctrl+Shift+O` |
 | 上一张 / 下一张 | `←` / `→`，`PageUp` / `PageDown`，鼠标滚轮 |
 | 第一张 / 最后一张 | `Home` / `End` |
 | 上一个 / 下一个文件夹（或相邻漫画卷） | `Ctrl+PageUp` / `Ctrl+PageDown` |
@@ -94,6 +97,10 @@
 | 幻灯片开始或暂停 | `Space` |
 | 动图暂停或播放 / 逐帧后退或 TIFF 上一页 / 逐帧前进或下一页 | `P` / `[` / `]` |
 | 双页并排漫画模式 / 切换左→右与右→左方向 / 单页微调对齐 | `D` / `Shift+D` / `Shift+←`、`Shift+→` |
+| 双图同步缩放 AB 细节对比 / 锁定或解锁基准图 A | `B` / `Shift+B` |
+| RAW+JPG 同名成对联动开关 / 原地切换 RAW ↔ JPG | `Alt+G` / `G` |
+| 快速标记或取消精选星标 ★ / 评为 1~5 星 / 清除星级 | `M` / `Ctrl+Shift+1` ~ `5` / `Alt+0` |
+| 开关 ICC 广色域色彩管理（Display P3 / AdobeRGB → sRGB） | `Alt+I` |
 | 局部放大镜（按住临时显示 / 锁定常驻） | 按住 `Z` 或按住鼠标中键 / `Shift+Z` |
 | 光标像素坐标与拾色胶囊 / 复制光标处 `#HEX` 色值 | `C` / `Alt+C` |
 | 画面简要信息 OSD / 右侧 EXIF+直方图标签页 | `Tab` / `I` |
@@ -141,7 +148,7 @@ python -m venv .venv
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
 ```
 
-脚本将依次自动完成：清理旧目录 → 运行全套 `pytest` 测试 → `PyInstaller` 打包并执行无 Python 环境六格式自检 → 调用 `ISCC.exe` 编译 `installer\Output\KanTu-Setup-1.1.0-x64.exe` → 压缩生成 `dist\KanTu-1.1.0-portable-x64.zip` → 输出 `dist\SHA256SUMS.txt` 校验文件。
+脚本将依次自动完成：清理旧目录 → 运行全套 `pytest` 测试 → `PyInstaller` 打包并执行无 Python 环境六格式自检 → 调用 `ISCC.exe` 编译 `installer\Output\KanTu-Setup-1.2.0-x64.exe` → 压缩生成 `dist\KanTu-1.2.0-portable-x64.zip` → 输出 `dist\SHA256SUMS.txt` 校验文件。
 
 ---
 

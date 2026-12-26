@@ -7,7 +7,7 @@ from pathlib import Path
 
 __app_name__ = "KanTu"
 __app_display_name__ = "KanTu 看图器"
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __publisher__ = "KanTu contributors"
 __credits__ = "由 HYSJ、Gemini、Claude 共同开发"
 

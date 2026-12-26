@@ -25,19 +25,20 @@ def _ensure_qapp() -> QApplication:
 
 
 def test_single_source_version_and_no_hardcoded_duplicates() -> None:
-    """验证版本号在 kantu/__init__.py 中定义为 1.1.0，且 build.spec / kantu.iss / build_release.ps1 均动态读取它。"""
+    """验证版本号在 kantu/__init__.py 中定义为 1.2.0，且 build.spec / kantu.iss / build_release.ps1 均动态读取它。"""
     project_root = Path(__file__).resolve().parent.parent
-    assert kantu.__version__ == "1.1.0"
+    assert kantu.__version__ == "1.2.0"
 
     spec_text = (project_root / "build.spec").read_text(encoding="utf-8")
     assert '_read_init_const("__version__")' in spec_text
-    assert '"1.1.0"' not in spec_text
+    assert '"1.2.0"' not in spec_text
 
     iss_path = project_root / "installer" / "kantu.iss"
     iss_raw = iss_path.read_bytes()
     assert iss_raw.startswith(b"\xef\xbb\xbf"), "Inno Setup 脚本应使用 UTF-8 BOM 以确保中文在任意系统语言下无乱码"
     iss_text = iss_raw.decode("utf-8-sig")
     assert "kantu\\__init__.py" in iss_text
+    assert '#define MyAppVersion "1.2.0"' not in iss_text
     assert '#define MyAppVersion "1.1.0"' not in iss_text
     assert '#define MyAppVersion "1.0.0"' not in iss_text
 

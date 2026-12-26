@@ -4,6 +4,27 @@ All notable changes to **KanTu（看图器）** are documented in this file.
 
 ---
 
+## [1.2.0] - 2026-12-26
+
+### Added
+* **RAW + JPG Same-Stem Pair Mode (`Alt+G` / `G`)**:
+  * Fold same-directory, same-stem camera RAW (e.g. `.RW2`/`.ARW`/`.CR3`/`.NEF`/`.DNG`) + `.JPG` pairs into a single logical shot with `[JPG+RAW]` / `[RAW+JPG]` badges in the Playlist, Thumbnail Strip, Title Bar, and Tab OSD.
+  * Press `G` to swap `JPG ↔ RAW` in-place while preserving exact zoom magnification, pan position, and rotation with zero flicker.
+  * Linked file management: Recycle Bin deletion (`Delete`), stem-preserving Rename (`F2`, with transactional rollback on conflict), Copy/Move, Quick-Sort slots (`Alt+1`–`Alt+9`), and Star Ratings automatically apply to both paired files together.
+* **Synchronized Split-View AB Detail Comparison (`B` / `Shift+B`)**:
+  * Dual independent side-by-side `ImageView` viewports where zooming (mouse wheel, `+`/`-`, `1`, `0`) and panning on either side instantaneously synchronizes the opposite viewport's normalized `(X, Y)` center and equivalent framing magnification—even across different resolutions.
+  * Automatically compares `JPG vs RAW` on folded pairs, or press `Shift+B` to pin Reference Image A while cycling burst candidates B with `←`/`→`.
+* **Non-Destructive Star Rating (1–5 ★) & Pick Basket + Optional XMP Sidecar**:
+  * Rate photos (`M` to toggle 5★ Pick, `Ctrl+Shift+1`–`5` for 1–5★, `Alt+0` to clear) without ever modifying original image binaries; persisted atomically in `%APPDATA%\KanTu\ratings.json`.
+  * Optional standard Adobe `.xmp` sidecar sync (`<xmp:Rating>`, preserving existing Lightroom/CameraRaw tags) for seamless Lightroom Classic / Bridge interoperability.
+  * Gold star badges on Thumbnail Strip & Playlist rows, star filter dropdown (`≥1★`–`5★`), `Sort by Star Rating`, and asynchronous batch Copy/Move export of rated photos (including paired RAW companions).
+* **ICC Wide-Gamut Color Management (`Alt+I`)**:
+  * Background worker-thread ICC profile detection and conversion (`Display P3`, `Adobe RGB`, `ProPhoto RGB`, `CMYK ICC` → `sRGB`) via Qt `QColorSpace` and Pillow `ImageCms` (LittleCMS2), with cache-key isolation and live ICC profile reporting in the Info Panel & Tab OSD.
+* **Expanded Zero-Temp-File Manga Archive Streaming (`.7z` / `.cb7` / `.rar` / `.cbr`)**:
+  * Extended `kantu/core/archive.py` beyond `.zip`/`.cbz` with a 4-tier in-memory streaming backend (ZIP magic-byte detection for misnamed `.cbr`/`.cb7`, 7-Zip CLI `-sccUTF-8 -so`, optional `py7zr`/`rarfile`, and Windows built-in `bsdtar`/`libarchive`), complete with `CREATE_NO_WINDOW` silence, a 24 MB member-bytes micro-cache, and `HKCU`/installer `.cb7` & `.cbr` file associations.
+
+---
+
 ## [1.1.0] - 2026-12-22
 
 ### Fixed & Improved (RAW Decoding)
